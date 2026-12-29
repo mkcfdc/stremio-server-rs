@@ -200,6 +200,14 @@ The lockfile pins some crates so the project also builds with Rust 1.85.
 | `STREMIO_RS_MAX_BODY_BYTES` | `2097152` | Max HTTP request body size in bytes (clamped `64 KiB..=32 MiB`) |
 | `STREMIO_RS_SEGMENT_CACHE_MAX` | `5G` | Max disk space for converted segments in the cache directory's `.segcache` folder; bytes or K/M/G suffix, `0` disables |
 | `STREMIO_RS_SEGMENT_CACHE_TTL` | `24h` | Time since last use before a cached segment expires; seconds or s/m/h/d suffix, `0` means no expiry |
+| `STREMIO_RS_NNTP_HOST` | unset | Server-side NNTP provider host used when an NZB stream omits `servers` (private mode) |
+| `STREMIO_RS_NNTP_PORT` | `563` / `119` | Server-side NNTP port (`563` for TLS, `119` for plain) |
+| `STREMIO_RS_NNTP_TLS` | `1` | Enable TLS (NNTPS) for the server-side NNTP provider (`0` disables) |
+| `STREMIO_RS_NNTP_USER`, `STREMIO_RS_NNTP_PASS` | unset | Server-side NNTP credentials (never returned in API responses or logs) |
+| `STREMIO_RS_NNTP_CONNECTIONS` | `8` | Max pooled NNTP connections per server (clamped `1..=32`) |
+| `STREMIO_RS_NNTP_SERVERS_FILE` | `<cache>/nntp_servers.json` | Optional mode-0600 JSON file listing one or more NNTP servers |
+| `STREMIO_RS_NZB_MEM_CACHE_MB` | `64` | Bounded L1 in-memory LRU cache for decoded NZB segments (`0` disables) |
+| `STREMIO_RS_NZB_DISK_CACHE_MB` | `512` | Bounded L2 disk LRU cache under `<cache>/nzb_segments` (`0` disables) |
 | `STREMIO_RS_METRICS` | `1` | Set `0` to disable the `/status` and `/metrics` monitoring endpoints |
 | `STREMIO_RS_TORRENTS` | `1` | Set `0` to disable the `librqbit` torrent engine |
 | `CASTING_DISABLED` | `0` | Set `1` to disable mDNS/SSDP casting discovery |
@@ -355,7 +363,7 @@ src/
 ├── hls/                   # hlsv2 & Roku VOD HLS engine, probe cache, reaper, routes
 ├── torrent/               # librqbit engine, file-focus streaming, next-episode prefetch
 ├── archives/              # Streaming download + zip/tar/tgz/rar/7z extraction & Range streaming
-├── nzb/                   # NZB XML/yEnc parser, shared-TLS NNTP client, Range streaming
+├── nzb/                   # Pooled TLS NNTP client, yEnc, on-demand Range/read-ahead, bounded L1/L2 cache, stored RAR4/RAR5
 ├── subtitles/             # Matroska & MP4 subtitle timing signature inspector
 ├── casting/               # mDNS/SSDP discovery & Chromecast/DLNA playback control
 └── tests/                 # Server & compatibility test suites

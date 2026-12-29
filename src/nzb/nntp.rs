@@ -1,13 +1,22 @@
-use super::parser::decode_yenc;
-use super::{NntpServerCfg, NzbEntry, NzbFile};
+//! Pooled async NNTP / NNTPS (TLS) client for on-demand Usenet segment streaming.
+
+use super::cache::CachedSegment;
+use super::parser::decode_yenc_part;
+use super::NntpServerCfg;
 use crate::Shared;
 use axum::body::Bytes;
 use rustls::{ClientConfig, RootCertStore};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_rustls::TlsConnector;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const IO_TIMEOUT: Duration = Duration::from_secs(20);
+const IDLE_TTL: Duration = Duration::from_secs(60);
 
 fn shared_tls_connector() -> TlsConnector {
     static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
@@ -30,21 +39,170 @@ fn shared_tls_connector() -> TlsConnector {
 trait AsyncRw: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncRw for T {}
 
-pub(super) async fn nntp_fetch_body(
-    srv: &NntpServerCfg,
-    message_id: &str,
-) -> Result<Vec<u8>, String> {
+struct PooledConn {
+    reader: BufReader<Box<dyn AsyncRw>>,
+    last_used: Instant,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct PoolKey {
+    host: String,
+    port: u16,
+    user: String,
+    tls: bool,
+}
+
+struct ServerPool {
+    sem: Arc<Semaphore>,
+    idle: Mutex<VecDeque<PooledConn>>,
+}
+
+pub struct NntpPool {
+    pools: Mutex<HashMap<PoolKey, Arc<ServerPool>>>,
+}
+
+#[derive(Debug)]
+enum BodyErr {
+    /// Article missing (430); the connection is still usable.
+    NotFound(String),
+    /// Transport/protocol error; drop the connection.
+    Broken(String),
+}
+
+impl NntpPool {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pools: Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn server_pool(&self, srv: &NntpServerCfg) -> Arc<ServerPool> {
+        let key = PoolKey {
+            host: srv.host.clone(),
+            port: srv.port,
+            user: srv.user.clone(),
+            tls: srv.tls,
+        };
+        let mut map = self.pools.lock().await;
+        map.entry(key)
+            .or_insert_with(|| {
+                let permits = srv.max_conns.clamp(1, 32);
+                Arc::new(ServerPool {
+                    sem: Arc::new(Semaphore::new(permits)),
+                    idle: Mutex::new(VecDeque::new()),
+                })
+            })
+            .clone()
+    }
+
+    async fn pop_idle(sp: &ServerPool) -> Option<PooledConn> {
+        let mut q = sp.idle.lock().await;
+        while let Some(conn) = q.pop_front() {
+            if conn.last_used.elapsed() < IDLE_TTL {
+                return Some(conn);
+            }
+        }
+        None
+    }
+
+    async fn push_idle(sp: &ServerPool, mut conn: PooledConn, max_conns: usize) {
+        conn.last_used = Instant::now();
+        let mut q = sp.idle.lock().await;
+        if q.len() < max_conns.clamp(1, 32) {
+            q.push_back(conn);
+        }
+    }
+
+    pub async fn fetch_body(
+        &self,
+        srv: &NntpServerCfg,
+        message_id: &str,
+    ) -> Result<Vec<u8>, String> {
+        let sp = self.server_pool(srv).await;
+        let _permit = sp
+            .sem
+            .acquire()
+            .await
+            .map_err(|_| "nntp pool closed".to_string())?;
+
+        // Try a reused idle connection first; if it fails with a transport error,
+        // transparently retry once on a fresh connection.
+        if let Some(mut conn) = Self::pop_idle(&sp).await {
+            match send_body(&mut conn.reader, message_id).await {
+                Ok(raw) => {
+                    Self::push_idle(&sp, conn, srv.max_conns).await;
+                    return Ok(raw);
+                }
+                Err(BodyErr::NotFound(msg)) => {
+                    Self::push_idle(&sp, conn, srv.max_conns).await;
+                    return Err(msg);
+                }
+                Err(BodyErr::Broken(_)) => {
+                    // Drop broken idle connection and fall through to open a fresh one.
+                }
+            }
+        }
+
+        let mut conn = open_conn(srv).await?;
+        match send_body(&mut conn.reader, message_id).await {
+            Ok(raw) => {
+                Self::push_idle(&sp, conn, srv.max_conns).await;
+                Ok(raw)
+            }
+            Err(BodyErr::NotFound(msg)) => {
+                Self::push_idle(&sp, conn, srv.max_conns).await;
+                Err(msg)
+            }
+            Err(BodyErr::Broken(msg)) => Err(msg),
+        }
+    }
+
+    pub async fn evict_idle(&self) {
+        let pools: Vec<Arc<ServerPool>> = {
+            let map = self.pools.lock().await;
+            map.values().cloned().collect()
+        };
+        for sp in pools {
+            let mut q = sp.idle.lock().await;
+            q.retain(|c| c.last_used.elapsed() < IDLE_TTL);
+        }
+    }
+}
+
+async fn read_line_timeout(
+    reader: &mut BufReader<Box<dyn AsyncRw>>,
+    line: &mut String,
+) -> Result<usize, String> {
+    line.clear();
+    tokio::time::timeout(IO_TIMEOUT, reader.read_line(line))
+        .await
+        .map_err(|_| "nntp read timeout".to_string())?
+        .map_err(|e| format!("nntp read: {}", e))
+}
+
+async fn write_all_timeout(
+    reader: &mut BufReader<Box<dyn AsyncRw>>,
+    bytes: &[u8],
+) -> Result<(), String> {
+    tokio::time::timeout(IO_TIMEOUT, reader.get_mut().write_all(bytes))
+        .await
+        .map_err(|_| "nntp write timeout".to_string())?
+        .map_err(|e| format!("nntp write: {}", e))
+}
+
+async fn open_conn(srv: &NntpServerCfg) -> Result<PooledConn, String> {
     let addr = format!("{}:{}", srv.host, srv.port);
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr))
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
         .await
         .map_err(|_| "nntp connect timeout".to_string())?
         .map_err(|e| format!("nntp connect: {}", e))?;
+    let _ = tcp.set_nodelay(true);
 
     let stream: Box<dyn AsyncRw> = if srv.tls {
         let connector = shared_tls_connector();
         let sni = rustls::pki_types::ServerName::try_from(srv.host.clone())
             .map_err(|_| "invalid nntp hostname".to_string())?;
-        let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(sni, tcp))
+        let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(sni, tcp))
             .await
             .map_err(|_| "nntp tls timeout".to_string())?
             .map_err(|e| format!("nntp tls: {}", e))?;
@@ -53,40 +211,21 @@ pub(super) async fn nntp_fetch_body(
         Box::new(tcp)
     };
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::with_capacity(64 * 1024, stream);
     let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| format!("nntp greeting: {}", e))?;
+    read_line_timeout(&mut reader, &mut line).await?;
     if !line.starts_with("200") && !line.starts_with("201") {
         return Err("nntp bad greeting".into());
     }
 
     if !srv.user.is_empty() {
         let cmd = format!("AUTHINFO USER {}\r\n", srv.user);
-        reader
-            .get_mut()
-            .write_all(cmd.as_bytes())
-            .await
-            .map_err(|e| format!("nntp auth user write: {}", e))?;
-        line.clear();
-        reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| e.to_string())?;
+        write_all_timeout(&mut reader, cmd.as_bytes()).await?;
+        read_line_timeout(&mut reader, &mut line).await?;
         if line.starts_with("381") {
             let pcmd = format!("AUTHINFO PASS {}\r\n", srv.pass);
-            reader
-                .get_mut()
-                .write_all(pcmd.as_bytes())
-                .await
-                .map_err(|e| format!("nntp auth pass write: {}", e))?;
-            line.clear();
-            reader
-                .read_line(&mut line)
-                .await
-                .map_err(|e| e.to_string())?;
+            write_all_timeout(&mut reader, pcmd.as_bytes()).await?;
+            read_line_timeout(&mut reader, &mut line).await?;
             if !line.starts_with("281") {
                 return Err("nntp auth failed".into());
             }
@@ -95,36 +234,55 @@ pub(super) async fn nntp_fetch_body(
         }
     }
 
+    Ok(PooledConn {
+        reader,
+        last_used: Instant::now(),
+    })
+}
+
+async fn send_body(
+    reader: &mut BufReader<Box<dyn AsyncRw>>,
+    message_id: &str,
+) -> Result<Vec<u8>, BodyErr> {
     let mid = if message_id.starts_with('<') {
         message_id.to_string()
     } else {
         format!("<{}>", message_id)
     };
     let bcmd = format!("BODY {}\r\n", mid);
-    reader
-        .get_mut()
-        .write_all(bcmd.as_bytes())
+    write_all_timeout(reader, bcmd.as_bytes())
         .await
-        .map_err(|e| format!("nntp body write: {}", e))?;
-    line.clear();
-    reader
-        .read_line(&mut line)
+        .map_err(BodyErr::Broken)?;
+    let mut line = String::new();
+    let n = read_line_timeout(reader, &mut line)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(BodyErr::Broken)?;
+    if n == 0 {
+        return Err(BodyErr::Broken("nntp connection closed".into()));
+    }
+    if line.starts_with("430") {
+        return Err(BodyErr::NotFound(format!(
+            "nntp article not found ({})",
+            line.trim()
+        )));
+    }
     if !line.starts_with("222") {
-        return Err(format!("nntp article not found ({})", line.trim()));
+        return Err(BodyErr::Broken(format!(
+            "nntp unexpected reply ({})",
+            line.trim()
+        )));
     }
 
-    let mut raw = Vec::new();
-    let mut buf = Vec::new();
+    let mut raw = Vec::with_capacity(512 * 1024);
+    let mut buf = Vec::with_capacity(256);
     loop {
         buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut buf)
+        let n = tokio::time::timeout(IO_TIMEOUT, reader.read_until(b'\n', &mut buf))
             .await
-            .map_err(|e| format!("nntp body read: {}", e))?;
+            .map_err(|_| BodyErr::Broken("nntp body read timeout".into()))?
+            .map_err(|e| BodyErr::Broken(format!("nntp body read: {}", e)))?;
         if n == 0 {
-            break;
+            return Err(BodyErr::Broken("nntp unexpected EOF in body".into()));
         }
         if buf == b".\r\n" || buf == b".\n" {
             break;
@@ -136,45 +294,62 @@ pub(super) async fn nntp_fetch_body(
         };
         raw.extend_from_slice(slice);
     }
-    let _ = reader.get_mut().write_all(b"QUIT\r\n").await;
     Ok(raw)
 }
 
-pub(super) async fn fetch_file_bytes(
-    app: &Shared,
-    entry: &NzbEntry,
-    file: &NzbFile,
+/// Standalone single-shot fetch (kept for unit tests).
+#[cfg(test)]
+pub(super) async fn nntp_fetch_body(
+    srv: &NntpServerCfg,
+    message_id: &str,
 ) -> Result<Vec<u8>, String> {
-    if entry.servers.is_empty() {
+    let mut conn = open_conn(srv).await?;
+    let res = send_body(&mut conn.reader, message_id).await;
+    let _ = conn.reader.get_mut().write_all(b"QUIT\r\n").await;
+    res.map_err(|e| match e {
+        BodyErr::NotFound(s) | BodyErr::Broken(s) => s,
+    })
+}
+
+/// Fetch and yEnc-decode a single NZB segment, using L1/L2 cache, single-flight
+/// coalescing, and the NNTP connection pool across configured servers.
+pub(super) async fn fetch_segment(
+    app: &Shared,
+    servers: &[NntpServerCfg],
+    message_id: &str,
+) -> Result<CachedSegment, String> {
+    if servers.is_empty() {
         return Err("no NNTP servers configured for this NZB".into());
     }
-    let mut assembled = Vec::with_capacity(file.estimated_size as usize);
-    for seg in &file.segments {
-        if let Some(cached) = app.nzb.seg_cache.lock().await.get(&seg.message_id).cloned() {
-            assembled.extend_from_slice(&cached);
-            continue;
-        }
-        let mut decoded_opt: Option<Vec<u8>> = None;
-        let mut last_err = String::from("no NNTP server succeeded");
-        for srv in &entry.servers {
-            match nntp_fetch_body(srv, &seg.message_id).await {
-                Ok(raw) => {
-                    let dec = decode_yenc(&raw).unwrap_or(raw);
-                    decoded_opt = Some(dec);
-                    break;
+    let servers_owned = servers.to_vec();
+    let mid = message_id.to_string();
+    let pool = app.nzb.pool.clone();
+    let cache_dir = app.cfg.cache.clone();
+    app.nzb
+        .cache
+        .get_or_fetch(message_id, Some(&cache_dir), || async move {
+            let mut last_err = String::from("no NNTP server succeeded");
+            for srv in &servers_owned {
+                match pool.fetch_body(srv, &mid).await {
+                    Ok(raw) => {
+                        let seg = match decode_yenc_part(&raw) {
+                            Ok(part) => CachedSegment {
+                                data: Bytes::from(part.data),
+                                file_size: part.file_size,
+                                offset: part.offset,
+                            },
+                            Err(_) => CachedSegment {
+                                data: Bytes::from(raw),
+                                file_size: None,
+                                offset: None,
+                            },
+                        };
+                        return Ok(seg);
+                    }
+                    Err(e) => last_err = e,
                 }
-                Err(e) => last_err = e,
             }
-        }
-        let dec = decoded_opt.ok_or(last_err)?;
-        {
-            let mut cache = app.nzb.seg_cache.lock().await;
-            if cache.len() > 256 {
-                cache.clear();
-            }
-            cache.insert(seg.message_id.clone(), Bytes::from(dec.clone()));
-        }
-        assembled.extend_from_slice(&dec);
-    }
-    Ok(assembled)
+            Err(last_err)
+        })
+        .await
 }

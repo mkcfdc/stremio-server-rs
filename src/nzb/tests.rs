@@ -1,7 +1,16 @@
-use super::nntp::nntp_fetch_body;
-use super::parser::decode_yenc;
+use super::cache::{CachedSegment, SegmentCache};
+use super::nntp::{nntp_fetch_body, NntpPool};
+use super::parser::{decode_yenc, decode_yenc_part, rar_volume_sort_key};
+use super::rar::{
+    build_test_rar4_stored, build_test_rar5_stored, probe_rar_archive, RarProbeError,
+};
 use super::*;
+use axum::body::Bytes;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 
 fn encode_yenc_part(name: &str, data: &[u8]) -> Vec<u8> {
     let mut out = format!("=ybegin line=128 size={} name={}\r\n", data.len(), name).into_bytes();
@@ -16,6 +25,92 @@ fn encode_yenc_part(name: &str, data: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(format!("\r\n=yend size={}\r\n", data.len()).as_bytes());
     out
+}
+
+fn encode_yenc_multipart(
+    name: &str,
+    part: usize,
+    total_parts: usize,
+    total_size: usize,
+    begin_0: usize,
+    data: &[u8],
+) -> Vec<u8> {
+    let begin_1 = begin_0 + 1;
+    let end_1 = begin_0 + data.len();
+    let mut out = format!(
+        "=ybegin part={} total={} line=128 size={} name={}\r\n=ypart begin={} end={}\r\n",
+        part, total_parts, total_size, name, begin_1, end_1
+    )
+    .into_bytes();
+    for &b in data {
+        let enc = b.wrapping_add(42);
+        if matches!(enc, 0x00 | 0x0A | 0x0D | b'=') {
+            out.push(b'=');
+            out.push(enc.wrapping_add(64));
+        } else {
+            out.push(enc);
+        }
+    }
+    out.extend_from_slice(format!("\r\n=yend size={} part={}\r\n", data.len(), part).as_bytes());
+    out
+}
+
+async fn spawn_mock_nntp(
+    articles: HashMap<String, Vec<u8>>,
+) -> (u16, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let fetched = Arc::new(Mutex::new(Vec::<String>::new()));
+    let conns_c = conns.clone();
+    let fetched_c = fetched.clone();
+    let arts = Arc::new(articles);
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            conns_c.fetch_add(1, Ordering::SeqCst);
+            let arts = arts.clone();
+            let fetched = fetched_c.clone();
+            tokio::spawn(async move {
+                let mut r = BufReader::new(sock);
+                if r.get_mut()
+                    .write_all(b"200 Mock NNTP ready\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.starts_with("AUTHINFO USER ") {
+                        let _ = r.get_mut().write_all(b"381 PASS required\r\n").await;
+                    } else if line.starts_with("AUTHINFO PASS ") {
+                        let _ = r.get_mut().write_all(b"281 OK\r\n").await;
+                    } else if let Some(rest) = line.strip_prefix("BODY ") {
+                        let mid = rest.trim().trim_matches(['<', '>']).to_string();
+                        fetched.lock().await.push(mid.clone());
+                        if let Some(body) = arts.get(&mid) {
+                            let _ = r
+                                .get_mut()
+                                .write_all(format!("222 0 <{}> body\r\n", mid).as_bytes())
+                                .await;
+                            let _ = r.get_mut().write_all(body).await;
+                            let _ = r.get_mut().write_all(b".\r\n").await;
+                        } else {
+                            let _ = r.get_mut().write_all(b"430 No such article\r\n").await;
+                        }
+                    } else if line.starts_with("QUIT") {
+                        let _ = r.get_mut().write_all(b"205 Bye\r\n").await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, conns, fetched)
 }
 
 #[test]
@@ -40,59 +135,35 @@ fn parse_nzb_and_decode_yenc_roundtrip() {
     let yenc = encode_yenc_part("sample.txt", orig);
     let decoded = decode_yenc(&yenc).unwrap();
     assert_eq!(decoded, orig);
+
+    let mp = encode_yenc_multipart("movie.mkv", 2, 10, 1000, 100, b"ABCDEF");
+    let part = decode_yenc_part(&mp).unwrap();
+    assert_eq!(part.data, b"ABCDEF");
+    assert_eq!(part.file_size, Some(1000));
+    assert_eq!(part.offset, Some(100));
+    assert_eq!(part.name.as_deref(), Some("movie.mkv"));
+}
+
+#[test]
+fn rar_volume_sorting_handles_new_and_old_naming() {
+    let mut new_style = vec!["a.part10.rar", "a.part02.rar", "a.part01.rar"];
+    new_style.sort_by_key(|n| rar_volume_sort_key(n));
+    assert_eq!(
+        new_style,
+        vec!["a.part01.rar", "a.part02.rar", "a.part10.rar"]
+    );
+
+    let mut old_style = vec!["a.r01", "a.r00", "a.rar", "a.r02"];
+    old_style.sort_by_key(|n| rar_volume_sort_key(n));
+    assert_eq!(old_style, vec!["a.rar", "a.r00", "a.r01", "a.r02"]);
 }
 
 #[tokio::test]
 async fn nntp_mock_server_streaming() {
-    use tokio::net::TcpListener;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let part1 = encode_yenc_part("demo.txt", b"Hello ");
-    let part2 = encode_yenc_part("demo.txt", b"Usenet!");
-    let p1 = part1.clone();
-    let p2 = part2.clone();
-    tokio::spawn(async move {
-        for _ in 0..2 {
-            let (sock, _) = listener.accept().await.unwrap();
-            let mut r = BufReader::new(sock);
-            r.get_mut()
-                .write_all(b"200 Mock NNTP ready\r\n")
-                .await
-                .unwrap();
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if r.read_line(&mut line).await.unwrap_or(0) == 0 {
-                    break;
-                }
-                if line.starts_with("AUTHINFO USER ") {
-                    r.get_mut()
-                        .write_all(b"381 PASS required\r\n")
-                        .await
-                        .unwrap();
-                } else if line.starts_with("AUTHINFO PASS ") {
-                    r.get_mut().write_all(b"281 OK\r\n").await.unwrap();
-                } else if line.starts_with("BODY <seg1@mock>") {
-                    r.get_mut()
-                        .write_all(b"222 0 <seg1@mock> body\r\n")
-                        .await
-                        .unwrap();
-                    r.get_mut().write_all(&p1).await.unwrap();
-                    r.get_mut().write_all(b".\r\n").await.unwrap();
-                } else if line.starts_with("BODY <seg2@mock>") {
-                    r.get_mut()
-                        .write_all(b"222 0 <seg2@mock> body\r\n")
-                        .await
-                        .unwrap();
-                    r.get_mut().write_all(&p2).await.unwrap();
-                    r.get_mut().write_all(b".\r\n").await.unwrap();
-                } else if line.starts_with("QUIT") {
-                    r.get_mut().write_all(b"205 Bye\r\n").await.unwrap();
-                    break;
-                }
-            }
-        }
-    });
+    let mut arts = HashMap::new();
+    arts.insert("seg1@mock".into(), encode_yenc_part("demo.txt", b"Hello "));
+    arts.insert("seg2@mock".into(), encode_yenc_part("demo.txt", b"Usenet!"));
+    let (port, _, _) = spawn_mock_nntp(arts).await;
 
     let srv = NntpServerCfg {
         host: "127.0.0.1".into(),
@@ -107,4 +178,258 @@ async fn nntp_mock_server_streaming() {
     let mut all = b1;
     all.extend_from_slice(&b2);
     assert_eq!(all, b"Hello Usenet!");
+}
+
+#[tokio::test]
+async fn nntp_pool_reuses_connections() {
+    let mut arts = HashMap::new();
+    for i in 0..5 {
+        arts.insert(
+            format!("s{}@pool", i),
+            encode_yenc_part("f.bin", format!("chunk{}", i).as_bytes()),
+        );
+    }
+    let (port, conns, _) = spawn_mock_nntp(arts).await;
+    let pool = NntpPool::new();
+    let srv = NntpServerCfg {
+        host: "127.0.0.1".into(),
+        port,
+        user: "u".into(),
+        pass: "p".into(),
+        tls: false,
+        max_conns: 2,
+    };
+    for i in 0..5 {
+        let raw = pool
+            .fetch_body(&srv, &format!("s{}@pool", i))
+            .await
+            .unwrap();
+        assert_eq!(decode_yenc(&raw).unwrap(), format!("chunk{}", i).as_bytes());
+    }
+    // Sequential fetches should reuse a single pooled TCP connection.
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn segment_cache_bounds_memory_and_disk() {
+    let dir = std::env::temp_dir().join(format!(
+        "stremio-rs-segcache-test-{}",
+        crate::random_token()
+    ));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+
+    // Limit memory to 20 bytes and disk to 60 bytes (each record has 17 bytes overhead + 10 bytes payload = 27 bytes).
+    let cache = SegmentCache::with_limits(20, 60, Some(dir.clone()));
+    for i in 0..5u8 {
+        let seg = CachedSegment {
+            data: Bytes::from(vec![i; 10]),
+            file_size: Some(100),
+            offset: Some(i as u64 * 10),
+        };
+        cache.put(format!("k{}", i), seg, None).await;
+    }
+    assert!(cache.mem_bytes().await <= 20);
+    assert!(cache.disk_bytes().await <= 60);
+    let got = cache.get("k4", None).await.unwrap();
+    assert_eq!(got.data.as_ref(), &[4u8; 10]);
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn on_demand_range_and_seek_fetches_only_needed_segments() {
+    // 10 segments of 100 bytes each = 1000 bytes total.
+    let total = 1000usize;
+    let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+    let mut arts = HashMap::new();
+    let mut seg_xml = String::new();
+    for i in 0..10 {
+        let mid = format!("ondemand-seg{}@mock", i);
+        let chunk = &payload[i * 100..(i + 1) * 100];
+        arts.insert(
+            mid.clone(),
+            encode_yenc_multipart("big.mkv", i + 1, 10, total, i * 100, chunk),
+        );
+        seg_xml.push_str(&format!(
+            "<segment bytes=\"120\" number=\"{}\">{}</segment>",
+            i + 1,
+            mid
+        ));
+    }
+    let nzb_xml = format!(
+        r#"<?xml version="1.0"?><nzb><file subject='Test "big.mkv" yEnc (1/10)'><segments>{}</segments></file></nzb>"#,
+        seg_xml
+    );
+
+    let (port, _, fetched) = spawn_mock_nntp(arts).await;
+    let (base, _app, tmp) = crate::tests::spawn_test_server_with(|_| {}).await;
+    let http = reqwest::Client::new();
+
+    let cr = http
+        .post(format!("{}/nzb/create/seekkey", base))
+        .json(&json!({
+            "nzb": nzb_xml,
+            "servers": [format!("nntp://127.0.0.1:{}/2", port)]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cr.status(), StatusCode::OK);
+
+    // Request bytes 850..=949 (spans segments 8 and 9). Should NOT fetch segments 1..7!
+    let resp = http
+        .get(format!("{}/nzb/stream/seekkey/big.mkv", base))
+        .header(header::RANGE, "bytes=850-949")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_RANGE).unwrap(),
+        "bytes 850-949/1000"
+    );
+    let body = resp.bytes().await.unwrap();
+    assert_eq!(body.as_ref(), &payload[850..=949]);
+
+    let seen = fetched.lock().await.clone();
+    assert!(seen.contains(&"ondemand-seg0@mock".to_string()));
+    assert!(seen.contains(&"ondemand-seg8@mock".to_string()));
+    assert!(seen.contains(&"ondemand-seg9@mock".to_string()));
+    for skipped in 1..=7 {
+        assert!(
+            !seen.contains(&format!("ondemand-seg{}@mock", skipped)),
+            "should not have fetched unused segment {}",
+            skipped
+        );
+    }
+
+    let _ = tokio::fs::remove_dir_all(&tmp).await;
+}
+
+#[tokio::test]
+async fn rar4_multivolume_and_rar5_stored_streaming() {
+    // Build a 3-volume stored RAR4 archive containing a 300-byte "movie.mkv".
+    let full_payload: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+    let v0 = build_test_rar4_stored("movie.mkv", &full_payload[0..100], 300, true, false);
+    let v1 = build_test_rar4_stored("movie.mkv", &full_payload[100..200], 300, true, true);
+    let v2 = build_test_rar4_stored("movie.mkv", &full_payload[200..300], 300, false, true);
+
+    let mut arts = HashMap::new();
+    arts.insert("v0@rar".into(), encode_yenc_part("rel.part01.rar", &v0));
+    arts.insert("v1@rar".into(), encode_yenc_part("rel.part02.rar", &v1));
+    arts.insert("v2@rar".into(), encode_yenc_part("rel.part03.rar", &v2));
+    let r5_ok = build_test_rar5_stored("clip.mp4", b"0123456789abcdef", 16, 0);
+    let r5_comp = build_test_rar5_stored("clip.mp4", b"compressed", 10, 3);
+    arts.insert("r5ok@rar".into(), encode_yenc_part("ok.rar", &r5_ok));
+    arts.insert("r5comp@rar".into(), encode_yenc_part("comp.rar", &r5_comp));
+
+    let (port, _, fetched) = spawn_mock_nntp(arts).await;
+    let (_base, app, tmp) = crate::tests::spawn_test_server_with(|_| {}).await;
+    let srv = vec![NntpServerCfg {
+        host: "127.0.0.1".into(),
+        port,
+        user: "".into(),
+        pass: "".into(),
+        tls: false,
+        max_conns: 2,
+    }];
+    let mk_vol = |name: &str, mid: &str, len: usize| NzbFile {
+        name: name.into(),
+        segments: vec![NzbSegment {
+            number: 1,
+            bytes: len as u64,
+            message_id: mid.into(),
+        }],
+        estimated_size: len as u64,
+    };
+
+    let vols = vec![
+        mk_vol("rel.part01.rar", "v0@rar", v0.len()),
+        mk_vol("rel.part02.rar", "v1@rar", v1.len()),
+        mk_vol("rel.part03.rar", "v2@rar", v2.len()),
+    ];
+    let arc = probe_rar_archive(&app, &srv, vols).await.unwrap();
+    assert_eq!(arc.inner_name, "movie.mkv");
+    assert_eq!(arc.total_size, 300);
+    // Only volume 0 should have been fetched during probe!
+    assert_eq!(fetched.lock().await.len(), 1);
+
+    // Seek directly across volume 1 -> volume 2 boundary (bytes 150..=249).
+    let body = arc.clone().stream_range(app.clone(), srv.clone(), 150, 249);
+    let collected = axum::body::to_bytes(body, 1024).await.unwrap();
+    assert_eq!(collected.as_ref(), &full_payload[150..=249]);
+
+    // RAR5 stored
+    let r5_arc = probe_rar_archive(&app, &srv, vec![mk_vol("ok.rar", "r5ok@rar", r5_ok.len())])
+        .await
+        .unwrap();
+    assert_eq!(r5_arc.inner_name, "clip.mp4");
+    let r5_body = r5_arc.stream_range(app.clone(), srv.clone(), 4, 11);
+    let r5_bytes = axum::body::to_bytes(r5_body, 1024).await.unwrap();
+    assert_eq!(r5_bytes.as_ref(), b"456789ab");
+
+    // RAR5 compressed must be rejected cleanly
+    let err = probe_rar_archive(
+        &app,
+        &srv,
+        vec![mk_vol("comp.rar", "r5comp@rar", r5_comp.len())],
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(err, RarProbeError::Unsupported(_)));
+
+    let _ = tokio::fs::remove_dir_all(&tmp).await;
+}
+
+#[tokio::test]
+async fn private_mode_uses_server_configured_nntp_file() {
+    let mut arts = HashMap::new();
+    arts.insert(
+        "priv1@mock".into(),
+        encode_yenc_part("secret.mp4", b"PrivateModeData!"),
+    );
+    let (port, _, _) = spawn_mock_nntp(arts).await;
+    let (base, _app, tmp) = crate::tests::spawn_test_server_with(|_| {}).await;
+
+    // Write local server-side NNTP config file (mode 0600) in cache dir.
+    let cfg_path = tmp.join("nntp_servers.json");
+    tokio::fs::write(
+        &cfg_path,
+        serde_json::to_string(&json!([
+            {
+                "host": "127.0.0.1",
+                "port": port,
+                "user": "privuser",
+                "pass": "privpass",
+                "tls": false,
+                "connections": 2
+            }
+        ]))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let nzb_xml = r#"<?xml version="1.0"?><nzb><file subject='Test "secret.mp4" yEnc (1/1)'><segments><segment bytes="16" number="1">priv1@mock</segment></segments></file></nzb>"#;
+    let http = reqwest::Client::new();
+    // Client sends NO servers at all!
+    let cr = http
+        .post(format!("{}/nzb/create/privkey", base))
+        .json(&json!({ "nzb": nzb_xml }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cr.status(), StatusCode::OK);
+
+    let resp = http
+        .get(format!("{}/nzb/stream/privkey/secret.mp4", base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"PrivateModeData!");
+
+    let _ = tokio::fs::remove_dir_all(&tmp).await;
 }

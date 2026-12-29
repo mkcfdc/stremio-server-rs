@@ -249,15 +249,6 @@ pub(super) fn extract_tar_sync(
     Err("entry not found".into())
 }
 
-pub(crate) async fn extract_7z_or_rar_pub(
-    src: &Path,
-    work_dir: &Path,
-    file_idx: Option<usize>,
-    must_include: Option<&str>,
-) -> Result<(PathBuf, String), String> {
-    extract_7z_or_rar(src, work_dir, file_idx, must_include, None).await
-}
-
 pub(super) async fn extract_7z_or_rar(
     src: &Path,
     work_dir: &Path,

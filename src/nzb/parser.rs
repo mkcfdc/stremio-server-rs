@@ -1,12 +1,49 @@
 use super::{NntpServerCfg, NzbFile, NzbSegment};
+use flate2::read::GzDecoder;
 use serde_json::Value;
+use std::io::Read;
 use std::sync::OnceLock;
 
-pub(super) fn part_regex() -> &'static regex::Regex {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(r"(?:\.part|\.r)(\d+)(?:\.rar)?$").expect("static part regex")
-    })
+/// Sort key for multi-volume RAR sets:
+/// - `.part01.rar`, `.part02.rar`, ... -> (0, part_num)
+/// - `.rar` (old-style first volume) -> (1, 0)
+/// - `.r00`, `.r01`, ... -> (1, num + 1)
+pub(super) fn rar_volume_sort_key(name: &str) -> (u8, u64, String) {
+    let lower = name.to_ascii_lowercase();
+    static RE_PART: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_OLD_R: OnceLock<regex::Regex> = OnceLock::new();
+    if let Some(c) = RE_PART
+        .get_or_init(|| regex::Regex::new(r"\.part(\d+)\.rar$").expect("re"))
+        .captures(&lower)
+    {
+        if let Ok(n) = c[1].parse::<u64>() {
+            return (0, n, lower);
+        }
+    }
+    if lower.ends_with(".rar") {
+        return (1, 0, lower);
+    }
+    if let Some(c) = RE_OLD_R
+        .get_or_init(|| regex::Regex::new(r"\.r(\d+)$").expect("re"))
+        .captures(&lower)
+    {
+        if let Ok(n) = c[1].parse::<u64>() {
+            return (1, n.saturating_add(1), lower);
+        }
+    }
+    (2, 0, lower)
+}
+
+pub(super) fn decode_nzb_bytes(raw: &[u8]) -> Result<String, String> {
+    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        let mut dec = GzDecoder::new(raw);
+        let mut out = String::new();
+        dec.read_to_string(&mut out)
+            .map_err(|e| format!("gzip nzb decode: {}", e))?;
+        Ok(out)
+    } else {
+        Ok(String::from_utf8_lossy(raw).into_owned())
+    }
 }
 
 fn filename_from_subject(subject: &str, fallback_idx: usize) -> String {
@@ -16,6 +53,13 @@ fn filename_from_subject(subject: &str, fallback_idx: usize) -> String {
             if !name.is_empty() {
                 return name.to_string();
             }
+        }
+    }
+    // Look for a token with a recognizable media or archive extension.
+    for tok in subject.split_whitespace() {
+        let t = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']'));
+        if is_video(t) || archive_type_of(t).is_some() {
+            return t.to_string();
         }
     }
     let cleaned = subject.split_whitespace().next().unwrap_or("");
@@ -38,6 +82,7 @@ fn xml_attr(tag: &str, name: &str) -> Option<String> {
     Some(
         rest[1..1 + end]
             .replace("&quot;", "\"")
+            .replace("&apos;", "'")
             .replace("&amp;", "&")
             .replace("&lt;", "<")
             .replace("&gt;", ">"),
@@ -107,17 +152,62 @@ pub fn parse_nzb_xml(xml: &str) -> Vec<NzbFile> {
     files
 }
 
-/// Pure-Rust yEnc decoder (handles =ybegin, =ypart, =yend, escape '=' bytes, CRLF/LF).
-pub fn decode_yenc(raw: &[u8]) -> Result<Vec<u8>, String> {
+/// Decoded yEnc article along with its header metadata.
+#[derive(Clone, Debug)]
+pub struct YencPart {
+    pub data: Vec<u8>,
+    /// Total decoded file size from `=ybegin ... size=N`.
+    pub file_size: Option<u64>,
+    /// 0-based byte offset in the file from `=ypart begin=B` (converted from 1-based).
+    pub offset: Option<u64>,
+    /// Filename from `=ybegin ... name=...`.
+    #[allow(dead_code)]
+    pub name: Option<String>,
+}
+
+fn parse_yenc_u64(line: &[u8], key: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(line).ok()?;
+    let k = std::str::from_utf8(key).ok()?;
+    for tok in s.split_whitespace() {
+        if let Some(val) = tok.strip_prefix(k) {
+            if let Ok(n) = val.parse::<u64>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn parse_yenc_name(line: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(line).ok()?;
+    let idx = s.find(" name=")?;
+    let name = s[idx + 6..].trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Pure-Rust yEnc decoder returning decoded bytes and header offsets/sizes.
+pub fn decode_yenc_part(raw: &[u8]) -> Result<YencPart, String> {
     let mut in_body = false;
+    let mut file_size = None;
+    let mut offset = None;
+    let mut name = None;
     let mut out = Vec::with_capacity(raw.len());
     for line in raw.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.starts_with(b"=ybegin ") {
             in_body = true;
+            file_size = parse_yenc_u64(line, b"size=");
+            name = parse_yenc_name(line);
             continue;
         }
         if line.starts_with(b"=ypart ") {
+            if let Some(b) = parse_yenc_u64(line, b"begin=") {
+                offset = Some(b.saturating_sub(1));
+            }
             continue;
         }
         if line.starts_with(b"=yend ") {
@@ -143,7 +233,18 @@ pub fn decode_yenc(raw: &[u8]) -> Result<Vec<u8>, String> {
     if !in_body {
         return Err("not yEnc payload".into());
     }
-    Ok(out)
+    Ok(YencPart {
+        data: out,
+        file_size,
+        offset,
+        name,
+    })
+}
+
+/// Pure-Rust yEnc decoder (handles =ybegin, =ypart, =yend, escape '=' bytes, CRLF/LF).
+#[allow(dead_code)]
+pub fn decode_yenc(raw: &[u8]) -> Result<Vec<u8>, String> {
+    decode_yenc_part(raw).map(|p| p.data)
 }
 
 pub(super) fn parse_servers_from_json(v: &Value) -> Vec<NntpServerCfg> {
@@ -305,7 +406,121 @@ pub(super) fn archive_type_of(name: &str) -> Option<&'static str> {
 
 pub(super) fn is_video(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    [".mkv", ".mp4", ".avi", ".ts"]
+    [
+        ".mkv", ".mp4", ".avi", ".ts", ".m4v", ".webm", ".mov", ".m2ts", ".mpg", ".mpeg", ".wmv",
+    ]
+    .iter()
+    .any(|e| n.ends_with(e))
+}
+
+pub(super) fn is_sample_like(name: &str, estimated_size: u64) -> bool {
+    if estimated_size >= 50 * 1024 * 1024 {
+        return false;
+    }
+    static RE_SAMPLE: OnceLock<regex::Regex> = OnceLock::new();
+    RE_SAMPLE
+        .get_or_init(|| {
+            regex::Regex::new(r"(?i)(^|[.\s_\-()\[\]])sample([.\s_\-()\[\]]|$)").expect("re")
+        })
+        .is_match(name)
+}
+
+/// Load server-side NNTP provider config from env vars (STREMIO_RS_NNTP_*) and/or
+/// a private JSON file (STREMIO_RS_NNTP_SERVERS_FILE or <cache_dir>/nntp_servers.json).
+/// Credentials loaded here never leave the server in API responses or logs.
+pub(super) fn load_local_nntp_servers(cache_dir: &std::path::Path) -> Vec<NntpServerCfg> {
+    let mut out = Vec::new();
+    if let Ok(host) = std::env::var("STREMIO_RS_NNTP_HOST") {
+        let host = host.trim().to_string();
+        if !host.is_empty() {
+            let tls = std::env::var("STREMIO_RS_NNTP_TLS")
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+                .unwrap_or(true);
+            let port = std::env::var("STREMIO_RS_NNTP_PORT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .unwrap_or(if tls { 563 } else { 119 });
+            let user = std::env::var("STREMIO_RS_NNTP_USER").unwrap_or_default();
+            let pass = std::env::var("STREMIO_RS_NNTP_PASS").unwrap_or_default();
+            let max_conns = std::env::var("STREMIO_RS_NNTP_CONNECTIONS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(8)
+                .clamp(1, 32);
+            out.push(NntpServerCfg {
+                host,
+                port,
+                user,
+                pass,
+                tls,
+                max_conns,
+            });
+        }
+    }
+    let file_path = std::env::var("STREMIO_RS_NNTP_SERVERS_FILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| cache_dir.join("nntp_servers.json"));
+    if let Ok(raw) = std::fs::read_to_string(&file_path) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            let parsed = if v.is_array() {
+                parse_servers_from_json(&serde_json::json!({ "servers": v }))
+            } else {
+                parse_servers_from_json(&v)
+            };
+            out.extend(parsed);
+        }
+    }
+    out
+}
+
+/// Resolve effective NNTP servers:
+/// - If the client passed servers with credentials, use them.
+/// - If the client passed credential-free host entries, enrich matching hosts from local config
+///   (or fall back to local config if none have credentials).
+/// - If the client omitted servers (private mode), use local server-configured providers.
+pub(super) fn resolve_effective_servers(
+    requested: Vec<NntpServerCfg>,
+    local: Vec<NntpServerCfg>,
+) -> Vec<NntpServerCfg> {
+    if requested.is_empty() {
+        return local;
+    }
+    let mut enriched = Vec::with_capacity(requested.len());
+    for mut srv in requested {
+        if srv.user.is_empty() && srv.pass.is_empty() {
+            if let Some(m) = local
+                .iter()
+                .find(|l| l.host.eq_ignore_ascii_case(&srv.host) && l.port == srv.port)
+                .or_else(|| {
+                    local
+                        .iter()
+                        .find(|l| l.host.eq_ignore_ascii_case(&srv.host))
+                })
+            {
+                srv.user = m.user.clone();
+                srv.pass = m.pass.clone();
+                if srv.max_conns == 4 && m.max_conns != 4 {
+                    srv.max_conns = m.max_conns;
+                }
+            }
+        }
+        enriched.push(srv);
+    }
+    if enriched
         .iter()
-        .any(|e| n.ends_with(e))
+        .all(|s| s.user.is_empty() && s.pass.is_empty())
+        && !local.is_empty()
+    {
+        for l in local {
+            if !enriched
+                .iter()
+                .any(|e| e.host.eq_ignore_ascii_case(&l.host) && e.port == l.port)
+            {
+                enriched.push(l);
+            }
+        }
+    }
+    enriched
 }

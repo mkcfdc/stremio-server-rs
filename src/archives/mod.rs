@@ -25,7 +25,6 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::Mutex;
 
 use crate::{hash_id, percent_decode, query_str, Shared};
-pub(crate) use extract::extract_7z_or_rar_pub;
 use extract::{extract_7z_or_rar, extract_tar_sync, extract_zip_sync, CompatSelect};
 pub use stream::parse_byte_range;
 use stream::serve_file_with_range;

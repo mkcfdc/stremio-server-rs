@@ -5,14 +5,21 @@
 //!   - GET/POST /nzb/create/:createKey
 //!   - GET/HEAD /nzb/stream?key=...&fileIdx=...
 //!   - GET/HEAD /nzb/stream/:key/:fileName
+//!
+//! Streams files on demand over pooled NNTP/NNTPS (TLS) connections with yEnc
+//! decoding, HTTP Range / seek support, background read-ahead, bounded L1
+//! memory + L2 disk segment caching, and pure-Rust stored RAR4/RAR5 streaming.
 
+mod cache;
 mod nntp;
 mod parser;
+mod rar;
+mod stream;
 #[cfg(test)]
 mod tests;
 
 use axum::{
-    body::{Body, Bytes},
+    body::Body,
     extract::{Path as AxPath, RawQuery, State},
     http::{header, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
@@ -22,27 +29,43 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Mutex;
 
 use crate::{query_str, query_url, Shared};
-use nntp::fetch_file_bytes;
+use cache::SegmentCache;
+use nntp::NntpPool;
 pub use parser::parse_nzb_xml;
-use parser::{archive_type_of, is_video, nzb_urls, parse_servers_from_json};
+use parser::{
+    archive_type_of, decode_nzb_bytes, is_sample_like, is_video, load_local_nntp_servers, nzb_urls,
+    parse_servers_from_json, rar_volume_sort_key, resolve_effective_servers,
+};
+use rar::{probe_rar_archive, RarArchive, RarProbeError};
+use stream::{probe_file, stream_file_range, NzbFileMeta};
 
 const NZB_MAX_ENTRIES: usize = 64;
 const NZB_ENTRY_TTL: Duration = Duration::from_secs(1800);
-const NZB_SEG_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NntpServerCfg {
     pub host: String,
     pub port: u16,
     pub user: String,
     pub pass: String,
     pub tls: bool,
-    #[allow(dead_code)]
     pub max_conns: usize,
+}
+
+impl std::fmt::Debug for NntpServerCfg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NntpServerCfg")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("pass", &"[REDACTED]")
+            .field("tls", &self.tls)
+            .field("max_conns", &self.max_conns)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -63,19 +86,35 @@ pub struct NzbFile {
 pub struct NzbEntry {
     pub files: Vec<NzbFile>,
     pub servers: Vec<NntpServerCfg>,
+    pub file_metas: Arc<Mutex<HashMap<usize, Arc<NzbFileMeta>>>>,
+    pub rar_archive: Arc<Mutex<Option<Arc<RarArchive>>>>,
     pub touched: Instant,
+}
+
+impl NzbEntry {
+    pub fn new(files: Vec<NzbFile>, servers: Vec<NntpServerCfg>) -> Self {
+        Self {
+            files,
+            servers,
+            file_metas: Arc::new(Mutex::new(HashMap::new())),
+            rar_archive: Arc::new(Mutex::new(None)),
+            touched: Instant::now(),
+        }
+    }
 }
 
 pub struct NzbManager {
     pub entries: Mutex<HashMap<String, NzbEntry>>,
-    pub seg_cache: Mutex<HashMap<String, Bytes>>,
+    pub pool: Arc<NntpPool>,
+    pub cache: Arc<SegmentCache>,
 }
 
 impl NzbManager {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             entries: Mutex::new(HashMap::new()),
-            seg_cache: Mutex::new(HashMap::new()),
+            pool: NntpPool::new(),
+            cache: SegmentCache::new(),
         })
     }
 
@@ -93,20 +132,11 @@ impl NzbManager {
         map.insert(key, entry);
     }
 
-    pub async fn cache_segment(&self, key: String, data: Bytes) {
-        let mut cache = self.seg_cache.lock().await;
-        let total: usize = cache.values().map(|b| b.len()).sum();
-        if total.saturating_add(data.len()) > NZB_SEG_CACHE_MAX_BYTES {
-            cache.clear();
-        }
-        if data.len() <= NZB_SEG_CACHE_MAX_BYTES {
-            cache.insert(key, data);
-        }
-    }
-
     pub async fn evict_idle(&self) {
         let mut map = self.entries.lock().await;
         map.retain(|_, e| e.touched.elapsed() < NZB_ENTRY_TTL);
+        drop(map);
+        self.pool.evict_idle().await;
     }
 }
 
@@ -117,7 +147,10 @@ async fn create_compressed(
 ) -> Response {
     let data = &payload.data;
     let urls = nzb_urls(data);
-    if !data.get("servers").map(crate::lz::truthy).unwrap_or(false) {
+    let local_servers = load_local_nntp_servers(&app.cfg.cache);
+    let req_servers = parse_servers_from_json(data);
+    let servers = resolve_effective_servers(req_servers, local_servers);
+    if servers.is_empty() {
         return crate::lz::error("Cannot parse JSON data, err 3");
     }
     if urls.is_empty() {
@@ -130,10 +163,6 @@ async fn create_compressed(
             "Cannot parse JSON data, err 3"
         });
     }
-    let servers = parse_servers_from_json(data);
-    if servers.is_empty() {
-        return crate::lz::error("Cannot parse JSON data, err 3");
-    }
 
     let key = payload.key.clone();
     let mut all_files = Vec::new();
@@ -144,14 +173,27 @@ async fn create_compressed(
         if !resp.status().is_success() {
             continue;
         }
-        let Ok(txt) = resp.text().await else { continue };
+        let Ok(raw_bytes) = resp.bytes().await else {
+            continue;
+        };
+        let Ok(txt) = decode_nzb_bytes(&raw_bytes) else {
+            continue;
+        };
         let mut files = parse_nzb_xml(&txt);
+        let videos: Vec<_> = files
+            .iter()
+            .filter(|f| is_video(&f.name) && !is_sample_like(&f.name, f.estimated_size))
+            .cloned()
+            .collect();
         let archives: Vec<_> = files
             .iter()
             .filter(|f| archive_type_of(&f.name).is_some())
             .cloned()
             .collect();
-        if !archives.is_empty() {
+        if !videos.is_empty() {
+            files = videos;
+            files.sort_by_key(|a| std::cmp::Reverse(a.estimated_size));
+        } else if !archives.is_empty() {
             files = archives;
         } else {
             files.retain(|f| is_video(&f.name));
@@ -170,13 +212,13 @@ async fn create_compressed(
     let location = if let Some(kind) = archive_type {
         all_files.retain(|f| archive_type_of(&f.name) == Some(kind));
         if kind == "rar" {
-            all_files.sort_by_key(|f| {
-                let n = f.name.to_ascii_lowercase();
-                let re = parser::part_regex();
-                re.captures(&n)
-                    .and_then(|c| c[1].parse::<u64>().ok())
-                    .unwrap_or(0)
-            });
+            all_files.sort_by_key(|f| rar_volume_sort_key(&f.name));
+            // Stream stored RAR directly via /nzb/stream without full-archive download.
+            format!(
+                "/nzb/stream/{}/{}",
+                key,
+                crate::lz::encode(&all_files[0].name)
+            )
         } else {
             all_files.sort_by_key(|f| {
                 let n = &f.name;
@@ -185,73 +227,72 @@ async fn create_compressed(
                     .and_then(|x| x.parse::<u64>().ok())
                     .unwrap_or(if kind == "zip" { 99999 } else { 0 })
             });
+            let host = headers
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .filter(|h| !h.is_empty() && !h.contains('/') && !h.contains(' '))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("127.0.0.1:{}", app.cfg.port));
+            let parts: Vec<String> = all_files
+                .iter()
+                .map(|f| {
+                    format!(
+                        "http://{}/nzb/stream/{}/{}?raw=1",
+                        host,
+                        key,
+                        crate::lz::encode(&f.name)
+                    )
+                })
+                .collect();
+            app.archives.keys.lock().await.entry(key.clone()).or_insert(
+                crate::archives::ArchiveEntry {
+                    archive_type: kind.to_string(),
+                    urls: parts,
+                    compressed: true,
+                    touched: Instant::now(),
+                },
+            );
+            format!("/{}/stream?key={}", kind, key)
         }
-        let host = headers
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .filter(|h| !h.is_empty() && !h.contains('/') && !h.contains(' '))
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("127.0.0.1:{}", app.cfg.port));
-        let parts: Vec<String> = all_files
-            .iter()
-            .map(|f| {
-                format!(
-                    "http://{}/nzb/stream/{}/{}?raw=1",
-                    host,
-                    key,
-                    crate::lz::encode(&f.name)
-                )
-            })
-            .collect();
-        app.archives.keys.lock().await.entry(key.clone()).or_insert(
-            crate::archives::ArchiveEntry {
-                archive_type: kind.to_string(),
-                urls: parts,
-                compressed: true,
-                touched: Instant::now(),
-            },
-        );
-        format!("/{}/stream?key={}", kind, key)
     } else {
         format!("/nzb/stream/{}/{}", key, crate::lz::encode(&first.name))
     };
-    app.nzb.entries.lock().await.insert(
-        key,
-        NzbEntry {
-            files: all_files,
-            servers,
-            touched: Instant::now(),
-        },
-    );
+    app.nzb
+        .insert_entry(key, NzbEntry::new(all_files, servers))
+        .await;
     crate::lz::redirect(&location)
 }
 
 fn parse_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
+    let s = hdr.trim().strip_prefix("bytes=")?;
+    let first = s.split(',').next()?.trim();
+    let (a, b) = first.split_once('-')?;
     if total == 0 {
         return None;
     }
-    let spec = hdr.strip_prefix("bytes=")?.split(',').next()?.trim();
-    let (a, b) = spec.split_once('-')?;
     if a.is_empty() {
         let suf: u64 = b.parse().ok()?;
         if suf == 0 {
             return None;
         }
-        return Some((total.saturating_sub(suf), total - 1));
-    }
-    let start: u64 = a.parse().ok()?;
-    if start >= total {
-        return None;
-    }
-    let end = if b.is_empty() {
-        total - 1
+        let start = total.saturating_sub(suf);
+        Some((start, total - 1))
     } else {
-        b.parse::<u64>().ok()?.min(total - 1)
-    };
-    if end < start {
-        return None;
+        let start: u64 = a.parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if b.is_empty() {
+            total - 1
+        } else {
+            b.parse::<u64>().ok()?.min(total - 1)
+        };
+        if end < start {
+            None
+        } else {
+            Some((start, end))
+        }
     }
-    Some((start, end))
 }
 
 fn mime_for_name(name: &str) -> &'static str {
@@ -260,17 +301,64 @@ fn mime_for_name(name: &str) -> &'static str {
         "video/mp4"
     } else if l.ends_with(".mkv") {
         "video/x-matroska"
-    } else if l.ends_with(".avi") {
-        "video/x-msvideo"
     } else if l.ends_with(".webm") {
         "video/webm"
-    } else if l.ends_with(".ts") {
+    } else if l.ends_with(".avi") {
+        "video/x-msvideo"
+    } else if l.ends_with(".ts") || l.ends_with(".m2ts") {
         "video/mp2t"
-    } else if l.ends_with(".txt") {
+    } else if l.ends_with(".mov") {
+        "video/quicktime"
+    } else if l.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if l.ends_with(".txt") || l.ends_with(".nfo") {
         "text/plain; charset=utf-8"
     } else {
         "application/octet-stream"
     }
+}
+
+fn build_range_response(
+    method: &Method,
+    headers: &HeaderMap,
+    total: u64,
+    content_type: &'static str,
+    make_body: impl FnOnce(u64, u64) -> Body,
+) -> Response {
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let (status, start, end) = if let Some(rh) = range_hdr {
+        match parse_range(rh, total) {
+            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+            None => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{}", total))
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+            }
+        }
+    } else {
+        (StatusCode::OK, 0, total.saturating_sub(1))
+    };
+    let len = if total == 0 { 0 } else { end - start + 1 };
+    let mut b = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string());
+    if status == StatusCode::PARTIAL_CONTENT {
+        b = b.header(
+            header::CONTENT_RANGE,
+            format!("bytes {}-{}/{}", start, end, total),
+        );
+    }
+    if *method == Method::HEAD {
+        return b
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    b.body(make_body(start, end))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// POST/GET /nzb/create and /nzb/create/:createKey
@@ -305,24 +393,29 @@ pub async fn nzb_create(
         {
             if let Ok(resp) = app.relay_client.get(u).send().await {
                 if resp.status().is_success() {
-                    if let Ok(txt) = resp.text().await {
-                        nzb_xml = txt;
+                    if let Ok(raw) = resp.bytes().await {
+                        if let Ok(txt) = decode_nzb_bytes(&raw) {
+                            nzb_xml = txt;
+                        }
                     }
                 }
             }
         }
     } else if !body.is_empty() {
-        let s = String::from_utf8_lossy(&body);
-        if s.contains("<nzb") || s.contains("<file") {
-            nzb_xml = s.into_owned();
+        if let Ok(s) = decode_nzb_bytes(&body) {
+            if s.contains("<nzb") || s.contains("<file") {
+                nzb_xml = s;
+            }
         }
     }
     if nzb_xml.is_empty() {
         if let Some(u) = query_url(&q, &["nzbUrl", "url"]) {
             if let Ok(resp) = app.relay_client.get(&u).send().await {
                 if resp.status().is_success() {
-                    if let Ok(txt) = resp.text().await {
-                        nzb_xml = txt;
+                    if let Ok(raw) = resp.bytes().await {
+                        if let Ok(txt) = decode_nzb_bytes(&raw) {
+                            nzb_xml = txt;
+                        }
                     }
                 }
             }
@@ -335,6 +428,8 @@ pub async fn nzb_create(
         )
             .into_response();
     }
+    let local_servers = load_local_nntp_servers(&app.cfg.cache);
+    servers = resolve_effective_servers(servers, local_servers);
     if servers.is_empty() {
         let settings = app.settings.lock().await;
         let sv = Value::Object(settings.clone());
@@ -366,17 +461,13 @@ pub async fn nzb_create(
             })
         })
         .collect();
-    app.nzb.entries.lock().await.insert(
-        key.clone(),
-        NzbEntry {
-            files,
-            servers,
-            touched: Instant::now(),
-        },
-    );
+    app.nzb
+        .insert_entry(key.clone(), NzbEntry::new(files, servers))
+        .await;
     Json(json!({ "key": key, "files": file_list })).into_response()
 }
 
+/// GET/HEAD /nzb/stream?key=...&fileIdx=... and /nzb/stream/:key/:fileName
 pub async fn nzb_stream(
     State(app): State<Shared>,
     key_opt: Option<AxPath<(String, String)>>,
@@ -405,8 +496,10 @@ pub async fn nzb_stream(
         }
     };
 
-    let file_idx: usize = query_str(&q, &["fileIdx"])
-        .and_then(|s| s.parse().ok())
+    let raw_mode = query_str(&q, &["raw"]).as_deref() == Some("1");
+    let explicit_idx = query_str(&q, &["fileIdx"]).and_then(|s| s.parse::<usize>().ok());
+
+    let file_idx: usize = explicit_idx
         .or_else(|| {
             req_name.as_deref().and_then(|n| {
                 entry
@@ -416,12 +509,31 @@ pub async fn nzb_stream(
             })
         })
         .unwrap_or_else(|| {
+            // Prefer largest non-sample video, else first RAR volume, else largest file.
             entry
                 .files
                 .iter()
                 .enumerate()
+                .filter(|(_, f)| is_video(&f.name) && !is_sample_like(&f.name, f.estimated_size))
                 .max_by_key(|(_, f)| f.estimated_size)
                 .map(|(i, _)| i)
+                .or_else(|| {
+                    entry
+                        .files
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| archive_type_of(&f.name) == Some("rar"))
+                        .min_by_key(|(_, f)| rar_volume_sort_key(&f.name))
+                        .map(|(i, _)| i)
+                })
+                .or_else(|| {
+                    entry
+                        .files
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, f)| f.estimated_size)
+                        .map(|(i, _)| i)
+                })
                 .unwrap_or(0)
         });
 
@@ -429,118 +541,65 @@ pub async fn nzb_stream(
         return (StatusCode::NOT_FOUND, "file index out of range").into_response();
     };
 
-    let data: Bytes = match fetch_file_bytes(&app, &entry, file).await {
-        Ok(d) => Bytes::from(d),
-        Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
-    };
-    let out_name = file.name.clone();
-
-    let lower = out_name.to_ascii_lowercase();
-    if (lower.ends_with(".rar") || lower.ends_with(".7z"))
-        && query_str(&q, &["raw"]).as_deref() != Some("1")
-    {
-        let work = app.cfg.cache.join("nzb_work").join(&key);
-        let _ = tokio::fs::create_dir_all(&work).await;
-        let arc_path = work.join(&out_name);
-        if tokio::fs::write(&arc_path, &data).await.is_ok() {
-            if let Ok((extracted_path, extracted_name)) =
-                crate::archives::extract_7z_or_rar_pub(&arc_path, &work, None, None).await
-            {
-                if let Ok(meta) = tokio::fs::metadata(&extracted_path).await {
-                    let total = meta.len();
-                    let ct = mime_for_name(&extracted_name);
-                    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-                    let (status, start, end) = if let Some(rh) = range_hdr {
-                        match parse_range(rh, total) {
-                            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
-                            None => {
-                                let _ = tokio::fs::remove_dir_all(&work).await;
-                                return Response::builder()
-                                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                                    .header(header::CONTENT_RANGE, format!("bytes */{}", total))
-                                    .body(Body::empty())
-                                    .unwrap_or_else(|_| {
-                                        StatusCode::RANGE_NOT_SATISFIABLE.into_response()
-                                    });
-                            }
-                        }
-                    } else {
-                        (StatusCode::OK, 0, total.saturating_sub(1))
-                    };
-                    let len = if total == 0 { 0 } else { end - start + 1 };
-                    let mut b = Response::builder()
-                        .status(status)
-                        .header(header::CONTENT_TYPE, ct)
-                        .header(header::ACCEPT_RANGES, "bytes")
-                        .header(header::CONTENT_LENGTH, len.to_string());
-                    if status == StatusCode::PARTIAL_CONTENT {
-                        b = b.header(
-                            header::CONTENT_RANGE,
-                            format!("bytes {}-{}/{}", start, end, total),
-                        );
+    // Stored RAR4/RAR5 on-demand streaming (unless ?raw=1 was requested).
+    if !raw_mode && archive_type_of(&file.name) == Some("rar") {
+        let rar_arc = {
+            let cached = entry.rar_archive.lock().await.clone();
+            if let Some(arc) = cached {
+                arc
+            } else {
+                let mut rar_vols: Vec<NzbFile> = entry
+                    .files
+                    .iter()
+                    .filter(|f| archive_type_of(&f.name) == Some("rar"))
+                    .cloned()
+                    .collect();
+                rar_vols.sort_by_key(|f| rar_volume_sort_key(&f.name));
+                match probe_rar_archive(&app, &entry.servers, rar_vols).await {
+                    Ok(arc) => {
+                        *entry.rar_archive.lock().await = Some(arc.clone());
+                        arc
                     }
-                    if method == Method::HEAD {
-                        let _ = tokio::fs::remove_dir_all(&work).await;
-                        return b
-                            .body(Body::empty())
-                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                    Err(RarProbeError::Unsupported(msg)) => {
+                        return (StatusCode::UNPROCESSABLE_ENTITY, msg).into_response();
                     }
-                    if let Ok(mut f) = tokio::fs::File::open(&extracted_path).await {
-                        // On Linux, unlinking while the file descriptor is open frees the temp dir immediately
-                        // while allowing zero-copy streaming from the open fd.
-                        let _ = tokio::fs::remove_dir_all(&work).await;
-                        if f.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
-                            let stream = tokio_util::io::ReaderStream::new(f.take(len));
-                            return b.body(Body::from_stream(stream)).unwrap_or_else(|_| {
-                                StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                            });
-                        }
+                    Err(e) => {
+                        return (StatusCode::BAD_GATEWAY, e.to_string()).into_response();
                     }
                 }
             }
-        }
-        let _ = tokio::fs::remove_dir_all(&work).await;
+        };
+        let ct = mime_for_name(&rar_arc.inner_name);
+        let total = rar_arc.total_size;
+        let app_c = app.clone();
+        let servers_c = entry.servers.clone();
+        return build_range_response(&method, &headers, total, ct, move |start, end| {
+            rar_arc.stream_range(app_c, servers_c, start, end)
+        });
     }
 
-    let total = data.len() as u64;
-    let ct = mime_for_name(&out_name);
-    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let (status, start, end) = if let Some(rh) = range_hdr {
-        match parse_range(rh, total) {
-            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
-            None => {
-                return Response::builder()
-                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                    .header(header::CONTENT_RANGE, format!("bytes */{}", total))
-                    .body(Body::empty())
-                    .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+    // Direct file on-demand streaming.
+    let meta = {
+        let cached = entry.file_metas.lock().await.get(&file_idx).cloned();
+        if let Some(m) = cached {
+            m
+        } else {
+            match probe_file(&app, &entry.servers, file).await {
+                Ok(m) => {
+                    entry.file_metas.lock().await.insert(file_idx, m.clone());
+                    m
+                }
+                Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
             }
         }
-    } else {
-        (StatusCode::OK, 0, total.saturating_sub(1))
     };
-    let len = if total == 0 { 0 } else { end - start + 1 };
-    let mut b = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, ct)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, len.to_string());
-    if status == StatusCode::PARTIAL_CONTENT {
-        b = b.header(
-            header::CONTENT_RANGE,
-            format!("bytes {}-{}/{}", start, end, total),
-        );
-    }
-    if method == Method::HEAD {
-        return b
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    }
-    let slice = if total == 0 {
-        Bytes::new()
-    } else {
-        data.slice(start as usize..=end as usize)
-    };
-    b.body(Body::from(slice))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+
+    let ct = mime_for_name(&file.name);
+    let total = meta.total_size;
+    let app_c = app.clone();
+    let servers_c = entry.servers.clone();
+    let file_c = file.clone();
+    build_range_response(&method, &headers, total, ct, move |start, end| {
+        stream_file_range(app_c, servers_c, file_c, meta, start, end)
+    })
 }

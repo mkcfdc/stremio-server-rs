@@ -1,0 +1,595 @@
+//! Pure-Rust on-demand streamer for stored (uncompressed, unencrypted)
+//! single- and multi-volume RAR4 and RAR5 archives over NZB/NNTP.
+
+use super::parser::{is_sample_like, is_video};
+use super::stream::{probe_file, read_bytes_at, read_chunk_at, NzbFileMeta};
+use super::{NntpServerCfg, NzbFile};
+use crate::Shared;
+use axum::body::{Body, Bytes};
+use futures_util::stream;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+const RAR4_SIG: &[u8; 7] = b"Rar!\x1a\x07\x00";
+const RAR5_SIG: &[u8; 8] = b"Rar!\x1a\x07\x01\x00";
+const HEADER_PROBE_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RarFormat {
+    Rar4,
+    Rar5,
+}
+
+#[derive(Clone, Debug)]
+struct RarFileEntry {
+    name: String,
+    data_offset: u64,
+    pack_size: u64,
+    unp_size: u64,
+    stored: bool,
+    encrypted: bool,
+}
+
+#[derive(Clone, Debug)]
+struct VolumeSlice {
+    meta: Arc<NzbFileMeta>,
+    data_offset: u64,
+    pack_size: u64,
+}
+
+pub struct RarArchive {
+    pub inner_name: String,
+    pub total_size: u64,
+    format: RarFormat,
+    volumes: Vec<NzbFile>,
+    slices: RwLock<Vec<Option<VolumeSlice>>>,
+    vol1_pack: RwLock<Option<u64>>,
+}
+
+#[derive(Debug)]
+pub enum RarProbeError {
+    NotRar(String),
+    Unsupported(String),
+    Io(String),
+}
+
+impl std::fmt::Display for RarProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRar(s) | Self::Unsupported(s) | Self::Io(s) => write!(f, "{}", s),
+        }
+    }
+}
+
+fn read_u16_le(b: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
+}
+
+fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn read_vint(b: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let byte = *b.get(*pos)?;
+        *pos += 1;
+        val |= ((byte & 0x7f) as u64).checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn parse_rar4_headers(buf: &[u8]) -> Result<Vec<RarFileEntry>, RarProbeError> {
+    if buf.len() < RAR4_SIG.len() || &buf[..7] != RAR4_SIG {
+        return Err(RarProbeError::NotRar("missing RAR4 signature".into()));
+    }
+    let mut pos = 7usize;
+    let mut entries = Vec::new();
+    while pos + 7 <= buf.len() {
+        let head_type = buf[pos + 2];
+        let head_flags = read_u16_le(buf, pos + 3).unwrap_or(0);
+        let head_size = read_u16_le(buf, pos + 5).unwrap_or(0) as usize;
+        if head_size < 7 {
+            break;
+        }
+        let add_size = if (head_flags & 0x8000 != 0) || head_type == 0x74 {
+            read_u32_le(buf, pos + 7).unwrap_or(0) as u64
+        } else {
+            0
+        };
+        if head_type == 0x73 && (head_flags & 0x0080 != 0) {
+            return Err(RarProbeError::Unsupported(
+                "encrypted RAR4 headers cannot be streamed on demand".into(),
+            ));
+        }
+        if head_type == 0x74 {
+            if pos + 32 > buf.len() || pos + head_size > buf.len() {
+                break;
+            }
+            let pack_lo = read_u32_le(buf, pos + 7).unwrap_or(0) as u64;
+            let unp_lo = read_u32_le(buf, pos + 11).unwrap_or(0) as u64;
+            let method = buf[pos + 25];
+            let name_len = read_u16_le(buf, pos + 26).unwrap_or(0) as usize;
+            let is_large = (head_flags & 0x0100) != 0;
+            let (pack_size, unp_size, name_off) = if is_large {
+                if pos + 40 > buf.len() {
+                    break;
+                }
+                let pack_hi = read_u32_le(buf, pos + 32).unwrap_or(0) as u64;
+                let unp_hi = read_u32_le(buf, pos + 36).unwrap_or(0) as u64;
+                (pack_lo | (pack_hi << 32), unp_lo | (unp_hi << 32), pos + 40)
+            } else {
+                (pack_lo, unp_lo, pos + 32)
+            };
+            let name_end = (name_off + name_len).min(pos + head_size).min(buf.len());
+            let raw_name = &buf[name_off..name_end];
+            // Strip optional UTF-8 tail after NUL if LHD_UNICODE is set.
+            let name_bytes = raw_name.split(|&c| c == 0).next().unwrap_or(raw_name);
+            let name = String::from_utf8_lossy(name_bytes)
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or("video.mkv")
+                .to_string();
+            let is_dir = (head_flags & 0x00e0) == 0x00e0;
+            if !is_dir {
+                entries.push(RarFileEntry {
+                    name,
+                    data_offset: (pos + head_size) as u64,
+                    pack_size,
+                    unp_size,
+                    stored: method == 0x30,
+                    encrypted: (head_flags & 0x0004) != 0,
+                });
+            }
+            let next = (pos as u64)
+                .saturating_add(head_size as u64)
+                .saturating_add(pack_size);
+            if next >= buf.len() as u64 {
+                break;
+            }
+            pos = next as usize;
+            continue;
+        }
+        if head_type == 0x7b {
+            break;
+        }
+        let next = (pos as u64)
+            .saturating_add(head_size as u64)
+            .saturating_add(add_size);
+        if next >= buf.len() as u64 {
+            break;
+        }
+        pos = next as usize;
+    }
+    Ok(entries)
+}
+
+fn parse_rar5_headers(buf: &[u8]) -> Result<Vec<RarFileEntry>, RarProbeError> {
+    if buf.len() < RAR5_SIG.len() || &buf[..8] != RAR5_SIG {
+        return Err(RarProbeError::NotRar("missing RAR5 signature".into()));
+    }
+    let mut pos = 8usize;
+    let mut entries = Vec::new();
+    while pos + 6 <= buf.len() {
+        let _crc = read_u32_le(buf, pos);
+        let mut p = pos + 4;
+        let Some(head_size) = read_vint(buf, &mut p) else {
+            break;
+        };
+        let header_body_start = p;
+        let header_end = header_body_start.saturating_add(head_size as usize);
+        if header_end > buf.len() {
+            break;
+        }
+        let Some(head_type) = read_vint(buf, &mut p) else {
+            break;
+        };
+        let Some(head_flags) = read_vint(buf, &mut p) else {
+            break;
+        };
+        let extra_size = if head_flags & 0x01 != 0 {
+            read_vint(buf, &mut p).unwrap_or(0) as usize
+        } else {
+            0
+        };
+        let data_size = if head_flags & 0x02 != 0 {
+            read_vint(buf, &mut p).unwrap_or(0)
+        } else {
+            0
+        };
+
+        if head_type == 4 {
+            return Err(RarProbeError::Unsupported(
+                "encrypted RAR5 archive cannot be streamed on demand".into(),
+            ));
+        }
+        if head_type == 5 {
+            break;
+        }
+        if head_type == 2 {
+            let Some(file_flags) = read_vint(buf, &mut p) else {
+                break;
+            };
+            let Some(unp_size) = read_vint(buf, &mut p) else {
+                break;
+            };
+            let _attrs = read_vint(buf, &mut p);
+            if file_flags & 0x02 != 0 {
+                p = p.saturating_add(4); // mtime
+            }
+            if file_flags & 0x04 != 0 {
+                p = p.saturating_add(4); // data crc32
+            }
+            let Some(comp_info) = read_vint(buf, &mut p) else {
+                break;
+            };
+            let _host_os = read_vint(buf, &mut p);
+            let Some(name_len) = read_vint(buf, &mut p) else {
+                break;
+            };
+            let name_end = p.saturating_add(name_len as usize).min(header_end);
+            let name = String::from_utf8_lossy(&buf[p..name_end])
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or("video.mkv")
+                .to_string();
+
+            // Check extra area for encryption record (type 0x01).
+            let mut encrypted = false;
+            if extra_size > 0 && header_end >= extra_size {
+                let mut ep = header_end - extra_size;
+                while ep < header_end {
+                    let Some(rec_size) = read_vint(buf, &mut ep) else {
+                        break;
+                    };
+                    let rec_end = ep.saturating_add(rec_size as usize).min(header_end);
+                    if let Some(rec_type) = read_vint(buf, &mut ep) {
+                        if rec_type == 0x01 {
+                            encrypted = true;
+                        }
+                    }
+                    ep = rec_end;
+                }
+            }
+
+            let method = (comp_info >> 7) & 0x07;
+            let is_dir = (file_flags & 0x01) != 0;
+            if !is_dir {
+                entries.push(RarFileEntry {
+                    name,
+                    data_offset: header_end as u64,
+                    pack_size: data_size,
+                    unp_size,
+                    stored: method == 0,
+                    encrypted,
+                });
+            }
+        }
+        let next = (header_end as u64).saturating_add(data_size);
+        if next >= buf.len() as u64 {
+            break;
+        }
+        pos = next as usize;
+    }
+    Ok(entries)
+}
+
+fn parse_volume_entries(buf: &[u8]) -> Result<(RarFormat, Vec<RarFileEntry>), RarProbeError> {
+    if buf.len() >= RAR5_SIG.len() && &buf[..8] == RAR5_SIG {
+        Ok((RarFormat::Rar5, parse_rar5_headers(buf)?))
+    } else if buf.len() >= RAR4_SIG.len() && &buf[..7] == RAR4_SIG {
+        Ok((RarFormat::Rar4, parse_rar4_headers(buf)?))
+    } else {
+        Err(RarProbeError::NotRar("not a RAR4 or RAR5 volume".into()))
+    }
+}
+
+fn pick_target_entry(entries: &[RarFileEntry]) -> Option<&RarFileEntry> {
+    let videos: Vec<&RarFileEntry> = entries
+        .iter()
+        .filter(|e| is_video(&e.name) && !is_sample_like(&e.name, e.unp_size))
+        .collect();
+    if let Some(best) = videos.into_iter().max_by_key(|e| e.unp_size) {
+        return Some(best);
+    }
+    entries.iter().max_by_key(|e| e.unp_size)
+}
+
+/// Probe volume 0 of a RAR set to construct a lazy on-demand `RarArchive`.
+pub(super) async fn probe_rar_archive(
+    app: &Shared,
+    servers: &[NntpServerCfg],
+    volumes: Vec<NzbFile>,
+) -> Result<Arc<RarArchive>, RarProbeError> {
+    if volumes.is_empty() {
+        return Err(RarProbeError::NotRar("no RAR volumes".into()));
+    }
+    let meta0 = probe_file(app, servers, &volumes[0])
+        .await
+        .map_err(RarProbeError::Io)?;
+    let hdr_bytes = read_bytes_at(app, servers, &volumes[0], &meta0, 0, HEADER_PROBE_BYTES)
+        .await
+        .map_err(RarProbeError::Io)?;
+    let (format, entries) = parse_volume_entries(&hdr_bytes)?;
+    let target = pick_target_entry(&entries)
+        .ok_or_else(|| RarProbeError::NotRar("no file entries found in RAR volume 0".into()))?;
+    if target.encrypted {
+        return Err(RarProbeError::Unsupported(
+            "encrypted RAR archive cannot be streamed on demand".into(),
+        ));
+    }
+    if !target.stored {
+        return Err(RarProbeError::Unsupported(
+            "compressed RAR archive cannot be streamed on demand (only store-mode RAR is supported)"
+                .into(),
+        ));
+    }
+
+    let mut slices = vec![None; volumes.len()];
+    slices[0] = Some(VolumeSlice {
+        meta: meta0,
+        data_offset: target.data_offset,
+        pack_size: target.pack_size,
+    });
+
+    Ok(Arc::new(RarArchive {
+        inner_name: target.name.clone(),
+        total_size: target.unp_size,
+        format,
+        volumes,
+        slices: RwLock::new(slices),
+        vol1_pack: RwLock::new(None),
+    }))
+}
+
+impl RarArchive {
+    async fn volume_slice(
+        &self,
+        app: &Shared,
+        servers: &[NntpServerCfg],
+        vol_idx: usize,
+    ) -> Result<VolumeSlice, String> {
+        if let Some(existing) = self
+            .slices
+            .read()
+            .await
+            .get(vol_idx)
+            .and_then(|s| s.clone())
+        {
+            return Ok(existing);
+        }
+        let file = self
+            .volumes
+            .get(vol_idx)
+            .ok_or_else(|| format!("RAR volume {} out of range", vol_idx))?;
+        let meta = probe_file(app, servers, file).await?;
+        let hdr = read_bytes_at(app, servers, file, &meta, 0, HEADER_PROBE_BYTES).await?;
+        let entries = match self.format {
+            RarFormat::Rar4 => parse_rar4_headers(&hdr),
+            RarFormat::Rar5 => parse_rar5_headers(&hdr),
+        }
+        .map_err(|e| e.to_string())?;
+        let entry = entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(&self.inner_name))
+            .or_else(|| entries.first())
+            .ok_or_else(|| format!("no file entry in RAR volume {}", vol_idx))?;
+        if entry.encrypted || !entry.stored {
+            return Err(format!("RAR volume {} is compressed or encrypted", vol_idx));
+        }
+        let slice = VolumeSlice {
+            meta,
+            data_offset: entry.data_offset,
+            pack_size: entry.pack_size,
+        };
+        if let Some(slot) = self.slices.write().await.get_mut(vol_idx) {
+            *slot = Some(slice.clone());
+        }
+        if vol_idx == 1 {
+            *self.vol1_pack.write().await = Some(slice.pack_size.max(1));
+        }
+        Ok(slice)
+    }
+
+    /// Map a logical offset inside the inner video file to `(vol_idx, offset_in_vol_payload, slice)`.
+    async fn locate(
+        &self,
+        app: &Shared,
+        servers: &[NntpServerCfg],
+        offset: u64,
+    ) -> Result<(usize, u64, VolumeSlice), String> {
+        let s0 = self.volume_slice(app, servers, 0).await?;
+        if offset < s0.pack_size || self.volumes.len() == 1 {
+            return Ok((0, offset, s0));
+        }
+        let cached_v1 = *self.vol1_pack.read().await;
+        let v1_pack = if let Some(p) = cached_v1 {
+            p
+        } else {
+            let s1 = self.volume_slice(app, servers, 1).await?;
+            s1.pack_size.max(1)
+        };
+        let after0 = offset - s0.pack_size;
+        let est_idx = (1 + (after0 / v1_pack) as usize).min(self.volumes.len() - 1);
+        let est_in_vol = after0 - ((est_idx - 1) as u64).saturating_mul(v1_pack);
+        let slice = self.volume_slice(app, servers, est_idx).await?;
+        if est_in_vol < slice.pack_size {
+            return Ok((est_idx, est_in_vol, slice));
+        }
+        // Fallback linear walk for non-uniform volume sizes.
+        let mut acc = s0.pack_size;
+        for i in 1..self.volumes.len() {
+            let s = self.volume_slice(app, servers, i).await?;
+            if offset < acc.saturating_add(s.pack_size) {
+                return Ok((i, offset - acc, s));
+            }
+            acc = acc.saturating_add(s.pack_size);
+        }
+        Err(format!("offset {} past end of RAR volumes", offset))
+    }
+
+    pub(super) fn stream_range(
+        self: Arc<Self>,
+        app: Shared,
+        servers: Vec<NntpServerCfg>,
+        start: u64,
+        end: u64,
+    ) -> Body {
+        let total = if end >= start && self.total_size > 0 {
+            end - start + 1
+        } else {
+            0
+        };
+        let s = stream::unfold(
+            (self, app, servers, start, total),
+            |(arc, app, servers, cursor, remaining)| async move {
+                if remaining == 0 {
+                    return None;
+                }
+                let (vol_idx, in_vol, slice) = match arc.locate(&app, &servers, cursor).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Some((
+                            Err(std::io::Error::other(e)),
+                            (arc, app, servers, cursor, 0),
+                        ));
+                    }
+                };
+                let avail_in_vol = slice.pack_size.saturating_sub(in_vol);
+                let want = remaining.min(avail_in_vol).min(1024 * 1024) as usize;
+                let vol_offset = slice.data_offset.saturating_add(in_vol);
+                let vol_file = &arc.volumes[vol_idx];
+                match read_chunk_at(
+                    &app,
+                    &servers,
+                    vol_file,
+                    &slice.meta,
+                    vol_offset,
+                    want,
+                    true,
+                )
+                .await
+                {
+                    Ok(chunk) if chunk.is_empty() => None,
+                    Ok(chunk) => {
+                        let n = chunk.len() as u64;
+                        Some((
+                            Ok::<Bytes, std::io::Error>(chunk),
+                            (arc, app, servers, cursor + n, remaining - n),
+                        ))
+                    }
+                    Err(e) => Some((
+                        Err(std::io::Error::other(e)),
+                        (arc, app, servers, cursor, 0),
+                    )),
+                }
+            },
+        );
+        Body::from_stream(s)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn build_test_rar4_stored(
+    name: &str,
+    payload: &[u8],
+    total_unp_size: u64,
+    split_after: bool,
+    split_before: bool,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(RAR4_SIG);
+    // Main archive header (0x73), 13 bytes
+    let mflags: u16 = if split_after || split_before {
+        0x0001
+    } else {
+        0
+    };
+    out.extend_from_slice(&0u16.to_le_bytes()); // crc
+    out.push(0x73);
+    out.extend_from_slice(&mflags.to_le_bytes());
+    out.extend_from_slice(&13u16.to_le_bytes());
+    out.extend_from_slice(&[0u8; 6]);
+    // File header (0x74)
+    let name_bytes = name.as_bytes();
+    let head_size = (32 + name_bytes.len()) as u16;
+    let mut fflags: u16 = 0x8000;
+    if split_before {
+        fflags |= 0x0001;
+    }
+    if split_after {
+        fflags |= 0x0002;
+    }
+    out.extend_from_slice(&0u16.to_le_bytes()); // crc
+    out.push(0x74);
+    out.extend_from_slice(&fflags.to_le_bytes());
+    out.extend_from_slice(&head_size.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // pack_size
+    out.extend_from_slice(&(total_unp_size as u32).to_le_bytes()); // unp_size
+    out.push(2); // host_os
+    out.extend_from_slice(&0u32.to_le_bytes()); // file_crc
+    out.extend_from_slice(&0u32.to_le_bytes()); // ftime
+    out.push(29); // unp_ver
+    out.push(0x30); // method = Store
+    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // attr
+    out.extend_from_slice(name_bytes);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[cfg(test)]
+pub(super) fn build_test_rar5_stored(
+    name: &str,
+    payload: &[u8],
+    total_unp_size: u64,
+    method: u64,
+) -> Vec<u8> {
+    fn push_vint(dst: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            dst.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(RAR5_SIG);
+    // Main header (type 1)
+    let mut mh = Vec::new();
+    push_vint(&mut mh, 1); // type = main
+    push_vint(&mut mh, 0); // flags
+    push_vint(&mut mh, 0); // archive flags
+    out.extend_from_slice(&0u32.to_le_bytes());
+    push_vint(&mut out, mh.len() as u64);
+    out.extend_from_slice(&mh);
+    // File header (type 2)
+    let mut fh = Vec::new();
+    push_vint(&mut fh, 2); // type = file
+    push_vint(&mut fh, 0x02); // flags: has data_size
+    push_vint(&mut fh, payload.len() as u64); // data_size
+    push_vint(&mut fh, 0); // file_flags
+    push_vint(&mut fh, total_unp_size); // unpacked_size
+    push_vint(&mut fh, 0); // attributes
+    push_vint(&mut fh, method << 7); // compression_info (method=0 => store)
+    push_vint(&mut fh, 0); // host_os
+    push_vint(&mut fh, name.len() as u64);
+    fh.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    push_vint(&mut out, fh.len() as u64);
+    out.extend_from_slice(&fh);
+    out.extend_from_slice(payload);
+    out
+}

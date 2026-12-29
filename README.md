@@ -191,6 +191,8 @@ The lockfile pins some crates so the project also builds with Rust 1.85.
 | `STREMIO_RS_IDLE_SEC` | `180` | Idle HLS job timeout in seconds (clamped `15..=86400`) |
 | `STREMIO_RS_MAX_TRANSCODES` | `4` | Max concurrent HLS transcodes (clamped `1..=16`, returns 503 when full) |
 | `STREMIO_RS_MAX_BODY_BYTES` | `2097152` | Max HTTP request body size in bytes (clamped `64 KiB..=32 MiB`) |
+| `STREMIO_RS_SEGMENT_CACHE_MAX` | `5G` | Max disk space for converted segments in the cache directory's `.segcache` folder; bytes or K/M/G suffix, `0` disables |
+| `STREMIO_RS_SEGMENT_CACHE_TTL` | `24h` | Time since last use before a cached segment expires; seconds or s/m/h/d suffix, `0` means no expiry |
 | `STREMIO_RS_TORRENTS` | `1` | Set `0` to disable the `librqbit` torrent engine |
 | `CASTING_DISABLED` | `0` | Set `1` to disable mDNS/SSDP casting discovery |
 | `STREMIO_RS_PROXY_POLICY` | `open` | Opt-in `/proxy` restriction: `open`, `block-private`, or `allowlist` |

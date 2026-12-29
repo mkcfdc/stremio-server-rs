@@ -2,6 +2,7 @@
 //! bounded ffprobe cache, concurrency limiting, and idle/shutdown cleanup.
 
 pub mod routes;
+pub mod segcache;
 
 use crate::config::Config;
 use crate::util::{hex, log, log_warn, query_all, query_str, random_token};
@@ -42,6 +43,24 @@ pub struct Job {
     pub last_restart: Instant,
     pub seek_lock: Arc<Mutex<()>>,
     pub pending_seek: Arc<AtomicUsize>,
+    /// Segment-cache profile key (None when caching does not apply to this job).
+    pub cache_key: Option<String>,
+    /// Original source URL (kept in memory only, for recomputing the key after fallback).
+    pub source_url: String,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    /// Highest segment index requested by the client.
+    pub last_req_seg: usize,
+    pub cache_tracking: std::sync::Mutex<CacheTracking>,
+    pub route: &'static str,
+}
+
+#[derive(Default)]
+pub struct CacheTracking {
+    /// First segments of seek runs; their copied audio may start early.
+    bad: std::collections::HashSet<usize>,
+    /// Segments already offered to the cache; evicted ones are not stored again.
+    seen: std::collections::HashSet<usize>,
 }
 
 const PROBE_CACHE_MAX: usize = 256;
@@ -472,6 +491,30 @@ fn watch_hw_encoder(app: &Shared, id: &str) {
             j.encoder_used = "libx264".into();
             j.fell_back = true;
             j.last_restart = Instant::now();
+            if j.cache_key.is_some() {
+                if let (Ok(mut t), Ok(rd)) = (j.cache_tracking.lock(), std::fs::read_dir(&j.dir)) {
+                    for e in rd.flatten() {
+                        if let Some(n) = parse_seg_num(&e.file_name().to_string_lossy()) {
+                            t.seen.insert(n);
+                        }
+                    }
+                }
+            }
+            let fallback_info = (
+                j.source_url.clone(),
+                j.query.clone(),
+                j.probe.clone(),
+                j.cache_key.is_some(),
+                j.route,
+            );
+            drop(jobs);
+            let (src_url, q, pr, had_key, route) = fallback_info;
+            if had_key {
+                let k = compute_cache_key(&app, &src_url, &pr, "libx264", &q, route).await;
+                if let Some(j) = app.jobs.lock().await.get_mut(&id) {
+                    j.cache_key = k;
+                }
+            }
             app.hw_disabled.store(true, Ordering::Relaxed);
             log_warn(&format!(
                 "job {} hardware encoder {} ({}), fell back to libx264; later jobs use libx264",
@@ -536,10 +579,26 @@ pub(super) fn build_vod_playlist(duration: f64, prefix: &str) -> String {
 }
 
 pub async fn kill_job(app: &Shared, id: &str, why: &str) {
+    if app
+        .jobs
+        .lock()
+        .await
+        .get(id)
+        .map(|j| j.cache_key.is_some())
+        .unwrap_or(false)
+    {
+        harvest_job(app, id).await;
+    }
     let job = app.jobs.lock().await.remove(id);
     if let Some(mut j) = job {
         if let Some(c) = j.child.as_mut() {
             let _ = c.kill().await;
+        }
+        if j.cache_key.is_some() {
+            log(&format!(
+                "job {} segment cache: {} hits, {} misses",
+                id, j.cache_hits, j.cache_misses
+            ));
         }
         app.tokens.lock().await.remove(&j.token);
         let _ = tokio::fs::remove_dir_all(&j.dir).await;
@@ -548,7 +607,13 @@ pub async fn kill_job(app: &Shared, id: &str, why: &str) {
 }
 
 /// Start (or reuse) a conversion of `url`, stored under `id`.
-pub(super) async fn start_job(app: &Shared, id: &str, url: &str, query: &str) -> PathBuf {
+pub(super) async fn start_job_for(
+    app: &Shared,
+    id: &str,
+    url: &str,
+    query: &str,
+    route: &'static str,
+) -> PathBuf {
     {
         let mut jobs = app.jobs.lock().await;
         if let Some(j) = jobs.get_mut(id) {
@@ -588,9 +653,26 @@ pub(super) async fn start_job(app: &Shared, id: &str, url: &str, query: &str) ->
     let src = local_src(app, &token);
     let encoder = pick_encoder(app);
     let copy_v = video_copy_ok(&p, app.cfg.max_width);
-    let args = ffmpeg_args(&app.cfg, &p, &encoder, &src, &dir, query, 0);
-    let child = spawn_ffmpeg(app, &args);
-    let watch = is_hw_encoder(&encoder) && !copy_v;
+    let cache_key = compute_cache_key(app, url, &p, &encoder, query, route).await;
+    // Start encoding at segment 0 unless it is cached; the cache worker then keeps
+    // ffmpeg ahead of playback, starting at the first uncached segment.
+    let seg0_cached = match &cache_key {
+        Some(k) => match app.seg_cache.get(k, 0).await {
+            Some(d) => {
+                materialize(&dir, 0, &d).await;
+                true
+            }
+            None => false,
+        },
+        None => false,
+    };
+    let child = if seg0_cached {
+        None
+    } else {
+        let args = ffmpeg_args(&app.cfg, &p, &encoder, &src, &dir, query, 0);
+        spawn_ffmpeg(app, &args)
+    };
+    let watch = !seg0_cached && is_hw_encoder(&encoder) && !copy_v;
     app.jobs.lock().await.insert(
         id.to_string(),
         Job {
@@ -606,6 +688,13 @@ pub(super) async fn start_job(app: &Shared, id: &str, url: &str, query: &str) ->
             last_restart: Instant::now(),
             seek_lock: Arc::new(Mutex::new(())),
             pending_seek: Arc::new(AtomicUsize::new(usize::MAX)),
+            cache_key,
+            source_url: url.to_string(),
+            cache_hits: if seg0_cached { 1 } else { 0 },
+            cache_misses: 0,
+            last_req_seg: 0,
+            cache_tracking: std::sync::Mutex::new(CacheTracking::default()),
+            route,
         },
     );
     if watch {
@@ -672,6 +761,68 @@ pub(super) async fn serve_file(app: &Shared, id: &str, name: &str) -> Response {
         }
     };
     let path = dir.join(name);
+    // Segment cache: prefer the cached copy (it is never the audio-early first segment
+    // of a seek run), and remember where the client is so the worker keeps ffmpeg ahead.
+    let cache_key = app
+        .jobs
+        .lock()
+        .await
+        .get(id)
+        .and_then(|j| j.cache_key.clone());
+    if let (Some(k), Some(req_seg)) = (&cache_key, parse_seg_num(name)) {
+        {
+            let mut jobs = app.jobs.lock().await;
+            if let Some(j) = jobs.get_mut(id) {
+                j.last_req_seg = req_seg;
+            }
+        }
+        harvest_job(app, id).await;
+        if let Some(d) = app.seg_cache.get(k, req_seg).await {
+            let mut jobs = app.jobs.lock().await;
+            if let Some(j) = jobs.get_mut(id) {
+                j.cache_hits += 1;
+            }
+            drop(jobs);
+            return ([(header::CONTENT_TYPE, "video/mp2t")], d).into_response();
+        }
+        let mut jobs = app.jobs.lock().await;
+        if let Some(j) = jobs.get_mut(id) {
+            j.cache_misses += 1;
+        }
+    }
+    if cache_key.is_some() && vod {
+        if let Some(req_seg) = parse_seg_num(name) {
+            let bad = app
+                .jobs
+                .lock()
+                .await
+                .get(id)
+                .map(|j| is_bad_segment(j, req_seg))
+                .unwrap_or(false);
+            if bad {
+                let _guard = seek_lock.lock().await;
+                let still_bad = {
+                    let jobs = app.jobs.lock().await;
+                    match jobs.get(id) {
+                        Some(j) if is_bad_segment(j, req_seg) => {
+                            let _ = tokio::fs::remove_file(&path).await;
+                            {
+                                let mut t =
+                                    j.cache_tracking.lock().unwrap_or_else(|e| e.into_inner());
+                                t.bad.remove(&req_seg);
+                                t.seen.remove(&req_seg);
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if still_bad {
+                    restart_at(app, id, req_seg, "redo seek-first segment").await;
+                }
+            }
+        }
+    }
     if !path.exists() && vod {
         if let Some(req_seg) = parse_seg_num(name) {
             let need_seek = {
@@ -721,8 +872,23 @@ pub(super) async fn serve_file(app: &Shared, id: &str, name: &str) -> Response {
                                     enc = "libx264".into();
                                     j.fell_back = true;
                                 }
+                                // With the segment cache, begin one segment early so the
+                                // requested segment is a clean continuation (the first
+                                // segment of a seek run can carry early audio).
+                                let start_seg = if j.cache_key.is_some() {
+                                    req_seg.saturating_sub(1)
+                                } else {
+                                    req_seg
+                                };
+                                if start_seg != req_seg && start_seg > 0 {
+                                    preserve_before_overwrite(app, j, start_seg).await;
+                                    let _ = tokio::fs::remove_file(
+                                        j.dir.join(format!("seg{}.ts", start_seg)),
+                                    )
+                                    .await;
+                                }
                                 let args = ffmpeg_args(
-                                    &app.cfg, &j.probe, &enc, &src, &j.dir, &j.query, req_seg,
+                                    &app.cfg, &j.probe, &enc, &src, &j.dir, &j.query, start_seg,
                                 );
                                 j.child = spawn_ffmpeg(app, &args);
                                 j.encoder_used = enc.clone();
@@ -732,7 +898,8 @@ pub(super) async fn serve_file(app: &Shared, id: &str, name: &str) -> Response {
                                     j.fell_back = false;
                                     watch_hw_encoder(app, id);
                                 }
-                                j.encode_start_seg = req_seg;
+                                mark_encode_start(j, start_seg);
+                                j.encode_start_seg = start_seg;
                                 j.last_restart = Instant::now();
                                 j.touched = Instant::now();
                                 log(&format!(
@@ -783,6 +950,9 @@ pub async fn reaper(app: Shared) {
             kill_job(&app, &id, "idle timeout").await;
         }
         // Every ~5 minutes, evict idle archive/nzb/ftp entries & stale tokens
+        if cycle % 4 == 0 {
+            app.seg_cache.sweep().await;
+        }
         if cycle % 20 == 0 {
             app.archives.evict_idle(&app.cfg.cache).await;
             app.nzb.evict_idle().await;
@@ -801,6 +971,372 @@ pub async fn reaper(app: Shared) {
         }
         if app.jobs.lock().await.len() > app.cfg.max_transcodes {
             log_warn("active transcode jobs exceed max_transcodes");
+        }
+    }
+}
+
+// ---------- converted-segment cache ----------
+
+/// How many segments past the client's latest request the encoder may run before it
+/// is paused (only when the segment cache is active for the job).
+pub const CACHE_READAHEAD_SEGS: usize = 15;
+
+fn profile_string(app: &Shared, p: &Probe, encoder: &str, query: &str, route: &str) -> String {
+    let copy_v = video_copy_ok(p, app.cfg.max_width);
+    let max_ch: u32 = query_str(query, &["maxAudioChannels"])
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6)
+        .clamp(1, 6);
+    let mut allowed = query_all(query, "audioCodecs");
+    allowed.sort();
+    format!(
+        "v2|enc={}|copyv={}|maxw={}|preset={}|crf={}|hwdec={}|acodec={}|ach={}|maxch={}|allowed={}|seg={}|route={route}|mpegts",
+        if copy_v { "copy" } else { encoder },
+        copy_v,
+        app.cfg.max_width,
+        app.cfg.preset,
+        app.cfg.crf,
+        app.cfg.hwdecode,
+        p.acodec,
+        p.channels,
+        max_ch,
+        allowed.join(",").to_ascii_lowercase(),
+        SEG_DUR
+    )
+}
+
+async fn source_validators(app: &Shared, url: &str) -> String {
+    // The relay client follows redirects, which debrid links commonly use.
+    let mut resp = app
+        .relay_client
+        .head(url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await;
+    if let Ok(r) = &resp {
+        let unsupported = matches!(
+            r.status(),
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED | StatusCode::FORBIDDEN
+        );
+        let no_metadata = r.status().is_success()
+            && !r.headers().contains_key(header::CONTENT_LENGTH)
+            && !r.headers().contains_key(header::ETAG)
+            && !r.headers().contains_key(header::LAST_MODIFIED);
+        if unsupported || no_metadata {
+            resp = app
+                .relay_client
+                .get(url)
+                .header(header::RANGE, "bytes=0-0")
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await;
+        }
+    }
+    let Ok(r) = resp else {
+        return String::new();
+    };
+    if !r.status().is_success() {
+        return String::new();
+    }
+    let h = |n: header::HeaderName| {
+        r.headers()
+            .get(n)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let len = if r.status() == StatusCode::PARTIAL_CONTENT {
+        h(header::CONTENT_RANGE)
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    } else {
+        h(header::CONTENT_LENGTH)
+    };
+    format!(
+        "len={};etag={};lm={}",
+        len,
+        h(header::ETAG),
+        h(header::LAST_MODIFIED)
+    )
+}
+
+/// Cache key for this source and output profile. Only VOD sources whose video is
+/// re-encoded (fixed 2 s keyframes) are cached, because copied video is split on the
+/// source keyframes and segment boundaries are not reproducible across seeks.
+async fn compute_cache_key(
+    app: &Shared,
+    url: &str,
+    p: &Probe,
+    encoder: &str,
+    query: &str,
+    route: &str,
+) -> Option<String> {
+    if !app.seg_cache.enabled() || !p.ok || p.duration <= 0.0 || video_copy_ok(p, app.cfg.max_width)
+    {
+        return None;
+    }
+    let identity = segcache::source_identity(url);
+    let validators = if identity.starts_with("torrent:") {
+        String::new()
+    } else {
+        source_validators(app, url).await
+    };
+    Some(segcache::cache_key(
+        &identity,
+        &validators,
+        &profile_string(app, p, encoder, query, route),
+    ))
+}
+
+fn child_running(j: &mut Job) -> bool {
+    match j.child.as_mut() {
+        Some(c) => matches!(c.try_wait(), Ok(None)),
+        None => false,
+    }
+}
+
+fn seg_exists(dir: &Path, n: usize) -> bool {
+    dir.join(format!("seg{}.ts", n)).exists()
+}
+
+/// Copy finished segments of a job into the cache. The first segment of a run that
+/// started from a seek is skipped: its audio can begin several seconds early.
+async fn harvest_job(app: &Shared, id: &str) {
+    let Some((dir, key)) = app
+        .jobs
+        .lock()
+        .await
+        .get(id)
+        .and_then(|j| j.cache_key.clone().map(|k| (j.dir.clone(), k)))
+    else {
+        return;
+    };
+    let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
+        return;
+    };
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(n) = parse_seg_num(&name) else {
+            continue;
+        };
+        let skip = {
+            let jobs = app.jobs.lock().await;
+            match jobs.get(id) {
+                Some(j) if j.dir == dir => {
+                    let t = j.cache_tracking.lock().unwrap_or_else(|e| e.into_inner());
+                    t.bad.contains(&n) || t.seen.contains(&n)
+                }
+                _ => return,
+            }
+        };
+        if skip {
+            continue;
+        }
+        let d = match tokio::fs::read(e.path()).await {
+            Ok(d) if !d.is_empty() => d,
+            _ => continue,
+        };
+        {
+            let jobs = app.jobs.lock().await;
+            let Some(j) = jobs.get(id) else { return };
+            if j.dir != dir || j.cache_key.as_deref() != Some(key.as_str()) {
+                continue;
+            }
+            let mut t = j.cache_tracking.lock().unwrap_or_else(|e| e.into_inner());
+            if t.bad.contains(&n) || !t.seen.insert(n) {
+                continue;
+            }
+        }
+        app.seg_cache.put(key.as_str(), n, &d).await;
+    }
+}
+
+fn is_bad_segment(j: &Job, n: usize) -> bool {
+    j.cache_tracking
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .bad
+        .contains(&n)
+}
+
+/// Prepare tracking for a new encode starting at the given segment.
+fn mark_encode_start(j: &Job, segment: usize) {
+    if j.cache_key.is_none() || segment == 0 {
+        return;
+    }
+    let mut t = j.cache_tracking.lock().unwrap_or_else(|e| e.into_inner());
+    t.bad.insert(segment);
+    t.seen.remove(&segment);
+}
+
+async fn materialize(dir: &Path, n: usize, data: &[u8]) {
+    let tmp = dir.join(format!("seg{}.cache.tmp", n));
+    if tokio::fs::write(&tmp, data).await.is_ok() {
+        let _ = tokio::fs::rename(&tmp, dir.join(format!("seg{}.ts", n))).await;
+    }
+}
+
+/// First segment >= from that is neither in the job dir nor in the cache.
+async fn first_gap(
+    app: &Shared,
+    dir: &Path,
+    key: &str,
+    from: usize,
+    limit: usize,
+) -> Option<usize> {
+    for n in from..=limit {
+        if seg_exists(dir, n) {
+            continue;
+        }
+        if app.seg_cache.contains(key, n).await {
+            continue;
+        }
+        return Some(n);
+    }
+    None
+}
+
+/// Start ffmpeg at segment `start` for job `id`.
+async fn restart_at(app: &Shared, id: &str, start: usize, why: &str) {
+    let start = start.saturating_sub(1);
+    let mut jobs = app.jobs.lock().await;
+    let Some(j) = jobs.get_mut(id) else { return };
+    if let Some(c) = j.child.as_mut() {
+        let _ = c.kill().await;
+    }
+    // The first segment of the new run will carry early audio; drop a stale copy.
+    if start > 0 {
+        preserve_before_overwrite(app, j, start).await;
+        let _ = tokio::fs::remove_file(j.dir.join(format!("seg{}.ts", start))).await;
+    }
+    let src = local_src(app, &j.token);
+    let mut enc = j.encoder_used.clone();
+    if is_hw_encoder(&enc) && app.hw_disabled.load(Ordering::Relaxed) {
+        enc = "libx264".into();
+        j.fell_back = true;
+    }
+    let args = ffmpeg_args(&app.cfg, &j.probe, &enc, &src, &j.dir, &j.query, start);
+    j.child = spawn_ffmpeg(app, &args);
+    j.encoder_used = enc.clone();
+    let watch = is_hw_encoder(&enc) && !video_copy_ok(&j.probe, app.cfg.max_width);
+    if watch {
+        j.fell_back = false;
+    }
+    mark_encode_start(j, start);
+    j.encode_start_seg = start;
+    j.last_restart = Instant::now();
+    drop(jobs);
+    if watch {
+        watch_hw_encoder(app, id);
+    }
+    log(&format!(
+        "job {} {} -> seg{} ({}s)",
+        id,
+        why,
+        start,
+        start as u64 * SEG_DUR
+    ));
+}
+
+/// Periodic cache maintenance: harvest finished segments, pause encoders that ran far
+/// ahead of the client or reached cached segments, and fill the next gap ahead of playback.
+pub async fn cache_worker(app: Shared) {
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tick.tick().await;
+        if !app.seg_cache.enabled() {
+            continue;
+        }
+        let ids: Vec<String> = app.jobs.lock().await.keys().cloned().collect();
+        for id in ids {
+            harvest_job(&app, &id).await;
+            maintain_job(&app, &id).await;
+        }
+    }
+}
+
+async fn maintain_job(app: &Shared, id: &str) {
+    let lock = app.jobs.lock().await.get(id).map(|j| j.seek_lock.clone());
+    let Some(lock) = lock else { return };
+    let Ok(_guard) = lock.try_lock() else { return };
+    let Some((dir, key, last_req, total, start)) = app.jobs.lock().await.get(id).and_then(|j| {
+        j.cache_key.clone().map(|k| {
+            (
+                j.dir.clone(),
+                k,
+                j.last_req_seg,
+                (j.probe.duration / SEG_DUR as f64).ceil().max(1.0) as usize,
+                j.encode_start_seg,
+            )
+        })
+    }) else {
+        return;
+    };
+    let last = total.saturating_sub(1);
+    let (running, head) = {
+        let mut jobs = app.jobs.lock().await;
+        let Some(j) = jobs.get_mut(id) else { return };
+        let r = child_running(j);
+        (r, encode_head(&j.dir, j.encode_start_seg))
+    };
+    if running {
+        let produced_any = seg_exists(&dir, start);
+        let next = if produced_any { head + 1 } else { start };
+        let far_ahead = produced_any && head > last_req + CACHE_READAHEAD_SEGS;
+        let next_cached = produced_any && next <= last && app.seg_cache.contains(&key, next).await;
+        if far_ahead || next_cached {
+            harvest_job(app, id).await;
+            let mut jobs = app.jobs.lock().await;
+            if let Some(j) = jobs.get_mut(id) {
+                if let Some(c) = j.child.as_mut() {
+                    let _ = c.kill().await;
+                }
+                j.child = None;
+            }
+        }
+        return;
+    }
+    if last_req > last {
+        return;
+    }
+    let hi = (last_req + CACHE_READAHEAD_SEGS).min(last);
+    if let Some(gap) = first_gap(app, &dir, &key, last_req, hi).await {
+        {
+            if !seg_exists(&dir, gap) && !app.seg_cache.contains(&key, gap).await {
+                let still_idle = {
+                    let mut jobs = app.jobs.lock().await;
+                    jobs.get_mut(id)
+                        .map(|j| {
+                            !child_running(j)
+                                && (j.last_restart.elapsed() >= Duration::from_millis(600))
+                        })
+                        .unwrap_or(false)
+                };
+                if still_idle {
+                    restart_at(app, id, gap, "cache fill").await;
+                }
+            }
+        }
+    }
+}
+
+async fn preserve_before_overwrite(app: &Shared, j: &Job, n: usize) {
+    let Some(key) = &j.cache_key else { return };
+    let eligible = {
+        let mut t = j.cache_tracking.lock().unwrap_or_else(|e| e.into_inner());
+        if t.bad.contains(&n) {
+            false
+        } else {
+            t.seen.insert(n)
+        }
+    };
+    if eligible {
+        if let Ok(d) = tokio::fs::read(j.dir.join(format!("seg{}.ts", n))).await {
+            if !d.is_empty() {
+                app.seg_cache.put(key, n, &d).await;
+            }
         }
     }
 }

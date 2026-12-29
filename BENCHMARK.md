@@ -99,3 +99,23 @@ Measured with `bench/prod-bench.py` (identical synthetic 1080p HEVC+AC3, 4K HEVC
 
 - Streaming archive downloads directly to disk and zero-copy slicing in `/nzb/stream` eliminated the largest memory spikes proportional to file size.
 - Shared HTTP/TLS clients, pre-compiled regexes, async file I/O on async paths, and HTTP pool tuning (`tcp_nodelay`, keep-alive) cut idle RSS by ~32–34% and trimmed HLS startup and seek latencies by 7–10%.
+
+---
+
+## Converted-segment cache
+
+Measured with `bench/segment-cache.py` on a generated 10-minute 1080p HEVC (24 fps) clip with 6-channel AC-3 audio, served over local HTTP with range support. The previous build is compared with the new build with the persistent segment cache enabled. Both use libx264. Values are medians of 3 runs per route.
+
+| Metric | hlsv2 before | hlsv2 after | /roku.m3u8 before | /roku.m3u8 after |
+|---|---:|---:|---:|---:|
+| Cold playlist | 383.0 ms | 380.1 ms | 381.8 ms | 382.9 ms |
+| Seek back to an already-converted segment, same job | 2.8 ms | 9.8 ms | 3.3 ms | 7.2 ms |
+| New job: seek to a previously converted segment (5:04) | 376.4 ms | 2.7 ms | 378.1 ms | 2.4 ms |
+| Seek forward, then back to a previously converted segment | 383.0 ms | 12.8 ms | 383.3 ms | 9.5 ms |
+| Replay after job destruction: playlist | 385.1 ms | 86.0 ms | 380.0 ms | 82.4 ms |
+| Replay after job destruction: playlist + first 30 s of video | 1845.8 ms | 112.1 ms | 1704.4 ms | 106.4 ms |
+| Replay: CPU time over a 5 s window (server + children) | 32.02 s | 0.11 s | 32.63 s | 0.11 s |
+
+The initial pass watched the first 60 seconds, seeked to 5:00 and converted several more segments before the job was destroyed. The replay then requested the first 30 seconds. Within the same job, the previous server already kept converted segments, so seeking back there was already fast; the cached path is a few milliseconds slower in that case because it reads and verifies the persistent copy.
+
+Continuity check: playback crossing from cached segments into a newly converted gap and back into cached segments kept video and audio timestamps continuous. Re-encoded video starts each 2-second segment with a forced keyframe.

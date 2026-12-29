@@ -172,7 +172,12 @@ pub async fn stats(State(app): State<Shared>) -> Response {
             merged.insert(k, v);
         }
     }
+    merged.insert("segmentCache".into(), app.seg_cache.stats_json().await);
     Json(serde_json::Value::Object(merged)).into_response()
+}
+
+pub async fn cache_stats(State(app): State<Shared>) -> Response {
+    Json(app.seg_cache.stats_json().await).into_response()
 }
 
 pub async fn network_info() -> Response {

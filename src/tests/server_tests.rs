@@ -37,6 +37,8 @@ async fn spawn_test_server_with(f: impl FnOnce(&mut Config)) -> (String, Shared,
         max_transcodes: 4,
         max_body_bytes: 2 * 1024 * 1024,
         proxy_policy: ProxyPolicy::Open,
+        segment_cache_max: 0,
+        segment_cache_ttl: std::time::Duration::from_secs(86400),
     };
     f(&mut cfg);
     let client = reqwest::Client::builder()
@@ -44,6 +46,8 @@ async fn spawn_test_server_with(f: impl FnOnce(&mut Config)) -> (String, Shared,
         .build()
         .unwrap();
     let relay_client = reqwest::Client::builder().build().unwrap();
+    let cache_max = cfg.segment_cache_max;
+    let cache_ttl = cfg.segment_cache_ttl;
     let app: Shared = Arc::new(App {
         cfg,
         jobs: Mutex::new(HashMap::new()),
@@ -58,6 +62,7 @@ async fn spawn_test_server_with(f: impl FnOnce(&mut Config)) -> (String, Shared,
         probe_cache: hls::ProbeCache::new(),
         hw_disabled: std::sync::atomic::AtomicBool::new(false),
         ftp: ftp::FtpManager::new(),
+        seg_cache: crate::hls::segcache::SegCache::open(&tmp, cache_max, cache_ttl),
     });
     let router = build_router(app.clone());
     tokio::spawn(async move {
@@ -921,4 +926,158 @@ async fn test_hw_encoder_exit_falls_back_to_libx264() {
 #[tokio::test]
 async fn test_hw_encoder_hang_falls_back_to_libx264() {
     hw_fallback_case("hang").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_segment_cache_mixed_hits_and_misses() {
+    use std::os::unix::fs::PermissionsExt;
+    for route in ["roku", "hlsv2"] {
+        let bin = std::env::temp_dir().join(format!("stremio-rs-cachetest-{}", random_token()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = bin.join("starts.log");
+        let fake = format!(
+            r#"#!/bin/sh
+prev=
+start=0
+out=
+for a in "$@"; do
+  case "$prev" in -start_number) start="$a";; esac
+  prev="$a"
+  out="$a"
+done
+echo "$start" >> '{}'
+d=$(dirname "$out")
+i=$start
+while [ "$i" -lt 30 ]; do
+  printf 'segment-%s' "$i" > "$d/seg$i.ts.tmp"
+  mv "$d/seg$i.ts.tmp" "$d/seg$i.ts"
+  i=$((i+1))
+done
+"#,
+            log.display()
+        );
+        for (name, body) in [("ffprobe", FAKE_FFPROBE.to_string()), ("ffmpeg", fake)] {
+            let p = bin.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (base, app, tmp) = spawn_test_server_with(|cfg| {
+            cfg.ffmpeg = bin.join("ffmpeg").to_string_lossy().into_owned();
+            cfg.ffprobe = bin.join("ffprobe").to_string_lossy().into_owned();
+            cfg.segment_cache_max = 1024 * 1024;
+        })
+        .await;
+        let client = reqwest::Client::new();
+        let src = "http://127.0.0.1:9/private-video.mkv";
+        let open = |sig: &'static str| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                let url = if route == "roku" {
+                    format!("{}/roku.m3u8?url={}?signature%3D{}", base, src, sig)
+                } else {
+                    format!(
+                        "{}/hlsv2/cachetest/video0.m3u8?mediaURL={}?signature%3D{}",
+                        base, src, sig
+                    )
+                };
+                let r = client.get(url).send().await.unwrap();
+                assert_eq!(r.status(), 200);
+                let body = r.text().await.unwrap();
+                let first = body
+                    .lines()
+                    .find(|l| !l.starts_with('#') && !l.is_empty())
+                    .unwrap();
+                if route == "roku" {
+                    format!("{}/{}", base, first.trim_end_matches("seg0.ts"))
+                } else {
+                    format!("{}/hlsv2/cachetest/", base)
+                }
+            }
+        };
+        let calls = || -> Vec<String> {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+
+        let _ = open("one").await;
+        let id = app.jobs.lock().await.keys().next().unwrap().clone();
+        let key = app
+            .jobs
+            .lock()
+            .await
+            .get(&id)
+            .unwrap()
+            .cache_key
+            .clone()
+            .unwrap();
+        for n in 0..30 {
+            let t0 = std::time::Instant::now();
+            while !tmp.join(&id).join(format!("seg{}.ts", n)).exists() {
+                assert!(t0.elapsed() < Duration::from_secs(10));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        hls::kill_all_jobs(&app, "test").await;
+        assert_eq!(calls(), vec!["0"]);
+
+        // A fully cached replay serves every segment without starting ffmpeg.
+        let prefix = open("two").await;
+        for n in 0..12 {
+            let body = client
+                .get(format!("{}seg{}.ts", prefix, n))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, format!("segment-{}", n));
+        }
+        assert_eq!(calls(), vec!["0"], "cached replay must not run ffmpeg");
+        hls::kill_all_jobs(&app, "test").await;
+
+        // Remove two separate groups to leave gaps between cached segments.
+        for n in [3, 4, 8] {
+            app.seg_cache.remove_for_test(&key, n).await;
+        }
+        let prefix = open("three").await;
+        assert_eq!(calls(), vec!["0"], "segment 0 is cached");
+        for n in 0..12 {
+            let r = client
+                .get(format!("{}seg{}.ts", prefix, n))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "segment {}", n);
+            assert_eq!(r.text().await.unwrap(), format!("segment-{}", n));
+        }
+        let after = calls();
+        assert_eq!(after.get(1).map(String::as_str), Some("2"), "{:?}", after);
+
+        let stats: serde_json::Value = client
+            .get(format!("{}/stats.json", base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(stats["segmentCache"]["hits"].as_u64().unwrap() >= 12);
+        assert!(stats["segmentCache"]["misses"].as_u64().unwrap() >= 2);
+        assert!(stats["segmentCache"]["bytesServed"].as_u64().unwrap() > 0);
+
+        hls::kill_all_jobs(&app, "test").await;
+        app.seg_cache.save_index().await;
+        for e in std::fs::read_dir(tmp.join(hls::segcache::CACHE_DIR_NAME)).unwrap() {
+            let data = std::fs::read(e.unwrap().path()).unwrap();
+            assert!(!String::from_utf8_lossy(&data).contains("private-video"));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&bin);
+    }
 }

@@ -155,6 +155,10 @@ pub struct Config {
     pub max_transcodes: usize,
     pub max_body_bytes: usize,
     pub proxy_policy: ProxyPolicy,
+    /// Segment cache size cap in bytes; 0 disables the cache.
+    pub segment_cache_max: u64,
+    /// Segment cache TTL; zero means no time-based expiry.
+    pub segment_cache_ttl: std::time::Duration,
 }
 
 impl Config {
@@ -218,6 +222,16 @@ impl Config {
                 .unwrap_or(2 * 1024 * 1024)
                 .clamp(64 * 1024, 32 * 1024 * 1024),
             proxy_policy: ProxyPolicy::from_env(),
+            segment_cache_max: crate::hls::segcache::parse_size(&env_or(
+                "STREMIO_RS_SEGMENT_CACHE_MAX",
+                "5G",
+            ))
+            .unwrap_or(5 * 1024 * 1024 * 1024),
+            segment_cache_ttl: crate::hls::segcache::parse_duration(&env_or(
+                "STREMIO_RS_SEGMENT_CACHE_TTL",
+                "24h",
+            ))
+            .unwrap_or(std::time::Duration::from_secs(86400)),
         }
     }
 }

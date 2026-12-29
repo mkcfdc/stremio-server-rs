@@ -55,6 +55,7 @@ pub struct App {
     /// Set after a hardware encoder fails; later jobs then use libx264.
     pub hw_disabled: std::sync::atomic::AtomicBool,
     pub ftp: Arc<ftp::FtpManager>,
+    pub seg_cache: hls::segcache::SegCache,
 }
 
 pub type Shared = Arc<App>;
@@ -113,6 +114,7 @@ fn build_router(app: Shared) -> Router {
             get(settings::get_settings).post(settings::post_settings),
         )
         .route("/stats.json", get(settings::stats))
+        .route("/cache", get(settings::cache_stats))
         .route("/network-info", get(settings::network_info))
         .route("/device-info", get(settings::device_info))
         .route("/hlsv2/probe", get(hls::routes::hlsv2_probe))
@@ -335,7 +337,10 @@ async fn main() {
     let _ = tokio::fs::create_dir_all(&cfg.cache).await;
     if let Ok(mut rd) = tokio::fs::read_dir(&cfg.cache).await {
         while let Ok(Some(e)) = rd.next_entry().await {
-            if e.path().is_dir() && e.file_name() != "torrents" {
+            if e.path().is_dir()
+                && e.file_name() != "torrents"
+                && e.file_name() != hls::segcache::CACHE_DIR_NAME
+            {
                 let _ = tokio::fs::remove_dir_all(e.path()).await;
             }
         }
@@ -394,8 +399,14 @@ async fn main() {
         probe_cache: hls::ProbeCache::new(),
         hw_disabled: std::sync::atomic::AtomicBool::new(false),
         ftp: ftp::FtpManager::new(),
+        seg_cache: hls::segcache::SegCache::open(
+            &cfg.cache,
+            cfg.segment_cache_max,
+            cfg.segment_cache_ttl,
+        ),
     });
     tokio::spawn(hls::reaper(app.clone()));
+    tokio::spawn(hls::cache_worker(app.clone()));
     let router = build_router(app.clone());
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     log(&format!(

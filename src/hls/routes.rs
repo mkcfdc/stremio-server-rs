@@ -2,7 +2,7 @@
 
 use super::{
     build_vod_playlist, ffprobe_json, kill_all_jobs, kill_job, m3u8, segments, serve_file,
-    start_job, wait_playlist, ProbeCache,
+    start_job_for, wait_playlist, ProbeCache,
 };
 use crate::util::{hash_id, query_url, random_token, safe_id};
 use crate::Shared;
@@ -39,7 +39,7 @@ pub async fn roku_m3u8(State(app): State<Shared>, RawQuery(q): RawQuery) -> Resp
     if let Err(resp) = check_transcode_capacity(&app, &id).await {
         return resp;
     }
-    let dir = start_job(&app, &id, &url, &q).await;
+    let dir = start_job_for(&app, &id, &url, &q, "roku").await;
     let (dur, probe_ok) = app
         .jobs
         .lock()
@@ -133,7 +133,7 @@ pub async fn hlsv2_master(
     let Some(url) = query_url(&q, &["mediaURL"]) else {
         return (StatusCode::BAD_REQUEST, "mediaURL required").into_response();
     };
-    start_job(&app, &id, &url, &q).await;
+    start_job_for(&app, &id, &url, &q, "hlsv2").await;
     // Single variant, muxed audio+video, MPEG-TS. No EXT-X-MEDIA renditions.
     let body = format!(
         "#EXTM3U
@@ -190,7 +190,7 @@ pub async fn hlsv2_media(
                 let Some(url) = query_url(&q, &["mediaURL"]) else {
                     return StatusCode::NOT_FOUND.into_response();
                 };
-                start_job(&app, &id, &url, &q).await
+                start_job_for(&app, &id, &url, &q, "hlsv2").await
             }
         }
     };

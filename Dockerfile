@@ -88,7 +88,7 @@ RUN set -eu; \
 
 # Shared runtime: stremio-rs only (it serves /roku.m3u8 itself), minimal ffmpeg, 7-Zip, yt-dlp on a slim python3.
 FROM alpine:3.25 AS runtime-base
-ARG VERSION=0.2.0
+ARG VERSION=0.3.0
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="stremio-server-rs" \
       org.opencontainers.image.description="Rust Stremio streaming server with Roku MPEG-TS HLS" \

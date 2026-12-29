@@ -5,7 +5,7 @@ The reported protocol `serverVersion` remains `4.23.0-rs` for client compatibili
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-29
 
 ### Changed
 - Merged the former separate Roku transcoder into `stremio-rs`: one binary serves `/roku.m3u8`, `/s/:id/:name` and `/stop`.
@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - Runtime fallback from `h264_vaapi` / `h264_amf` to libx264 for `/hlsv2` and `/roku.m3u8` (encoder fails to start, exits, or produces no segment within 10 s); later jobs use libx264. Added tests.
 - Docker image with automatic VAAPI detection, Docker Compose configuration, and a GHCR publishing workflow for both image variants.
+- Enabled GitHub Actions CI and publishing of multi-architecture (`linux/amd64`, `linux/arm64`) Docker images.
 
 ## [0.2.0] - 2026-12-29
 

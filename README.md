@@ -30,8 +30,8 @@ Two image variants are built from one [Dockerfile](Dockerfile):
 
 | Image tag | Contents |
 |---|---|
-| `:latest`, `:mini`, `:0.2.0` | CPU only (libx264). No VA drivers, Mesa or LLVM. About 87 MB. |
-| `:gpu`, `:0.2.0-gpu` | The same image plus VAAPI drivers: Mesa gallium for AMD and Intel iHD (Gen8+). Startup auto-detects the GPU and falls back to libx264. About 372 MB. |
+| `:latest`, `:mini`, `:0.3.0` | CPU only (libx264). No VA drivers, Mesa or LLVM. About 87 MB. |
+| `:gpu`, `:0.3.0-gpu` | The same image plus VAAPI drivers: Mesa gallium for AMD and Intel iHD (Gen8+). Startup auto-detects the GPU and falls back to libx264. About 372 MB. |
 
 Both ship only `stremio-rs` and use the same minimal ffmpeg/ffprobe built from source (common video, audio and subtitle decoders including AV1 via dav1d, DTS and TrueHD; libx264, AAC and h264_vaapi encoders; HLS, MPEG-TS, MP4 and Matroska muxers; HTTPS), the official static 7-Zip (including RAR extraction), and yt-dlp run by a slimmed python3. The Intel i965 driver is not included; iHD covers Gen8 and newer.
 

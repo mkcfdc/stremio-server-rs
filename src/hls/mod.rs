@@ -1,0 +1,806 @@
+//! HLS transcoding engine (hlsv2 + Roku VOD playlist) with instant forward/backward seek,
+//! bounded ffprobe cache, concurrency limiting, and idle/shutdown cleanup.
+
+pub mod routes;
+
+use crate::config::Config;
+use crate::util::{hex, log, log_warn, query_all, query_str, random_token};
+use crate::Shared;
+use axum::{
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+};
+use sha1::{Digest, Sha1};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{process::Command, sync::Mutex};
+
+pub const SEG_DUR: u64 = 2;
+pub const SEEK_AHEAD_SEGS: usize = 6;
+pub const SEEK_DEBOUNCE_MS: u64 = 250;
+const MAX_TOKENS: usize = 512;
+
+pub struct Job {
+    pub token: String,
+    pub dir: PathBuf,
+    pub child: Option<tokio::process::Child>,
+    pub touched: Instant,
+    pub query: String,
+    /// Encoder chosen for this job ("libx264", "h264_vaapi" or "h264_amf").
+    pub encoder_used: String,
+    /// True once the job runs on libx264 (or copies video), so no HW fallback applies.
+    pub fell_back: bool,
+    pub probe: Probe,
+    pub encode_start_seg: usize,
+    pub last_restart: Instant,
+    pub seek_lock: Arc<Mutex<()>>,
+    pub pending_seek: Arc<AtomicUsize>,
+}
+
+const PROBE_CACHE_MAX: usize = 256;
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(600);
+
+type ProbeEntry = (Instant, serde_json::Value);
+type ProbeCacheState = (HashMap<String, ProbeEntry>, VecDeque<String>);
+
+pub struct ProbeCache {
+    inner: Mutex<ProbeCacheState>,
+}
+
+impl ProbeCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new((HashMap::new(), VecDeque::new())),
+        }
+    }
+
+    pub(crate) fn key_for_url(url: &str) -> String {
+        let mut h = Sha1::new();
+        h.update(url.as_bytes());
+        hex(&h.finalize())
+    }
+
+    pub(crate) async fn get(&self, key: &str) -> Option<serde_json::Value> {
+        let mut guard = self.inner.lock().await;
+        if let Some((ts, val)) = guard.0.get(key) {
+            if ts.elapsed() < PROBE_CACHE_TTL {
+                return Some(val.clone());
+            }
+            guard.0.remove(key);
+        }
+        None
+    }
+
+    pub(crate) async fn put(&self, key: String, val: serde_json::Value) {
+        let mut guard = self.inner.lock().await;
+        if !guard.0.contains_key(&key) {
+            while guard.0.len() >= PROBE_CACHE_MAX {
+                if let Some(old) = guard.1.pop_front() {
+                    guard.0.remove(&old);
+                } else {
+                    break;
+                }
+            }
+            guard.1.push_back(key.clone());
+        }
+        guard.0.insert(key, (Instant::now(), val));
+    }
+}
+
+pub(crate) fn local_src(app: &Shared, token: &str) -> String {
+    format!("http://127.0.0.1:{}/src/{}", app.cfg.port, token)
+}
+
+pub(crate) async fn register_token(app: &Shared, url: String) -> String {
+    let token = random_token();
+    let mut map = app.tokens.lock().await;
+    if map.len() >= MAX_TOKENS {
+        // Retain only tokens currently referenced by active jobs
+        let active: std::collections::HashSet<String> = {
+            let jobs = app.jobs.lock().await;
+            jobs.values().map(|j| j.token.clone()).collect()
+        };
+        map.retain(|k, _| active.contains(k));
+        if map.len() >= MAX_TOKENS {
+            map.clear();
+        }
+    }
+    map.insert(token.clone(), url);
+    token
+}
+
+pub(crate) async fn ffprobe_json(app: &Shared, token: &str) -> Option<serde_json::Value> {
+    let src = local_src(app, token);
+    let fut = Command::new(&app.cfg.ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+            &src,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(25), fut)
+        .await
+        .ok()?
+        .ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+#[derive(Default, Clone)]
+pub struct Probe {
+    pub vcodec: String,
+    pub width: u32,
+    pub pix_fmt: String,
+    pub acodec: String,
+    pub channels: u32,
+    pub duration: f64,
+    pub ok: bool,
+}
+
+fn summarize(v: &serde_json::Value) -> Probe {
+    let mut p = Probe::default();
+    if let Some(streams) = v.get("streams").and_then(|s| s.as_array()) {
+        for s in streams {
+            let kind = s.get("codec_type").and_then(|x| x.as_str()).unwrap_or("");
+            let codec = s
+                .get("codec_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if kind == "video" && p.vcodec.is_empty() && codec != "mjpeg" && codec != "png" {
+                p.vcodec = codec;
+                p.width = s.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                p.pix_fmt = s
+                    .get("pix_fmt")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            } else if kind == "audio" && p.acodec.is_empty() {
+                p.acodec = codec;
+                p.channels = s.get("channels").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            }
+        }
+    }
+    p.duration = v
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|d| {
+            d.as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| d.as_f64())
+        })
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(0.0);
+    p.ok = !p.vcodec.is_empty();
+    p
+}
+
+fn video_copy_ok(p: &Probe, max_width: u32) -> bool {
+    p.vcodec == "h264"
+        && !(p.pix_fmt.contains("10") || p.pix_fmt.contains("12"))
+        && (p.width <= max_width || p.width <= 1920)
+}
+
+fn audio_copy_ok(p: &Probe) -> bool {
+    matches!(p.acodec.as_str(), "aac" | "ac3" | "eac3") && p.channels > 0 && p.channels <= 6
+}
+
+/// Seconds without a first segment before a hardware encoder is treated as failed.
+pub const HW_FALLBACK_SECS: u64 = 10;
+
+pub(crate) fn is_hw_encoder(enc: &str) -> bool {
+    enc == "h264_vaapi" || enc == "h264_amf"
+}
+
+/// Resolve the configured encoder ("auto" picks VAAPI on Linux when the render node
+/// exists, AMF on Windows, otherwise libx264). After a hardware failure, libx264 is
+/// used for the rest of the process lifetime.
+pub(crate) fn pick_encoder(app: &Shared) -> String {
+    if app.hw_disabled.load(Ordering::Relaxed) {
+        return "libx264".into();
+    }
+    match app.cfg.encoder.as_str() {
+        "auto" => {
+            if cfg!(target_os = "linux") && Path::new(&app.cfg.vaapi_device).exists() {
+                "h264_vaapi".into()
+            } else if cfg!(windows) {
+                "h264_amf".into()
+            } else {
+                "libx264".into()
+            }
+        }
+        "h264_vaapi" | "h264_amf" => app.cfg.encoder.clone(),
+        _ => "libx264".into(),
+    }
+}
+
+fn ffmpeg_args(
+    cfg: &Config,
+    p: &Probe,
+    encoder: &str,
+    src: &str,
+    dir: &Path,
+    query: &str,
+    start_seg: usize,
+) -> Vec<String> {
+    let s = |x: &str| x.to_string();
+    let mut a = vec![s("-nostdin"), s("-hide_banner"), s("-v"), s("error")];
+    let copy_v = video_copy_ok(p, cfg.max_width);
+    let hwdec = match cfg.hwdecode.as_str() {
+        "none" => s("none"),
+        "auto" => {
+            if encoder == "h264_vaapi" {
+                s("vaapi")
+            } else if encoder == "h264_amf" && cfg!(windows) {
+                s("d3d11va")
+            } else {
+                s("none")
+            }
+        }
+        other => other.to_string(),
+    };
+    let use_hwdec = !copy_v && p.ok && hwdec != "none" && is_hw_encoder(encoder);
+    let vaapi_frames = use_hwdec && hwdec == "vaapi";
+    if vaapi_frames {
+        a.extend([
+            s("-hwaccel"),
+            s("vaapi"),
+            s("-hwaccel_device"),
+            cfg.vaapi_device.clone(),
+            s("-hwaccel_output_format"),
+            s("vaapi"),
+        ]);
+    } else if use_hwdec {
+        a.extend([s("-hwaccel"), hwdec.clone()]);
+    } else if encoder == "h264_vaapi" && !copy_v {
+        a.extend([s("-vaapi_device"), cfg.vaapi_device.clone()]);
+    }
+    let start_sec = start_seg as u64 * SEG_DUR;
+    if start_sec > 0 {
+        a.extend([s("-ss"), start_sec.to_string()]);
+    }
+    a.extend([
+        s("-i"),
+        s(src),
+        s("-map"),
+        s("0:v:0"),
+        s("-map"),
+        s("0:a:0?"),
+        s("-sn"),
+        s("-dn"),
+    ]);
+    if copy_v {
+        a.extend([s("-c:v"), s("copy")]);
+    } else {
+        let w = cfg.max_width;
+        match encoder {
+            "h264_vaapi" => {
+                if vaapi_frames {
+                    a.extend([
+                        s("-vf"),
+                        format!("scale_vaapi=w='min({},iw)':h=-2:format=nv12", w),
+                    ]);
+                } else if use_hwdec {
+                    a.extend([
+                        s("-vf"),
+                        format!(
+                            "hwdownload,format=nv12,scale=w='min({},iw)':h=-2,format=nv12,hwupload",
+                            w
+                        ),
+                    ]);
+                } else {
+                    a.extend([
+                        s("-vf"),
+                        format!("format=nv12,hwupload,scale_vaapi=w='min({},iw)':h=-2", w),
+                    ]);
+                }
+                a.extend([
+                    s("-c:v"),
+                    s("h264_vaapi"),
+                    s("-profile:v"),
+                    s("high"),
+                    s("-qp"),
+                    s("23"),
+                ]);
+            }
+            "h264_amf" => {
+                a.extend([
+                    s("-vf"),
+                    format!("scale=w='min({},iw)':h=-2,format=nv12", w),
+                ]);
+                a.extend([
+                    s("-c:v"),
+                    s("h264_amf"),
+                    s("-quality"),
+                    s("speed"),
+                    s("-profile:v"),
+                    s("high"),
+                ]);
+            }
+            _ => {
+                a.extend([
+                    s("-vf"),
+                    format!("scale=w='min({},iw)':h=-2,format=yuv420p", w),
+                ]);
+                a.extend([
+                    s("-c:v"),
+                    s("libx264"),
+                    s("-preset"),
+                    cfg.preset.clone(),
+                    s("-crf"),
+                    cfg.crf.clone(),
+                    s("-profile:v"),
+                    s("high"),
+                ]);
+            }
+        }
+        a.extend([
+            s("-force_key_frames"),
+            format!("expr:gte(t,n_forced*{})", SEG_DUR),
+        ]);
+    }
+    if !p.ok || !p.acodec.is_empty() {
+        let max_ch: u32 = query_str(query, &["maxAudioChannels"])
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6)
+            .clamp(1, 6);
+        let allowed = query_all(query, "audioCodecs");
+        let codec_ok = if !allowed.is_empty() {
+            allowed.iter().any(|c| c.eq_ignore_ascii_case(&p.acodec))
+        } else {
+            matches!(p.acodec.as_str(), "aac" | "ac3" | "eac3")
+        };
+        if p.ok && codec_ok && p.channels > 0 && p.channels <= max_ch {
+            a.extend([s("-c:a"), s("copy")]);
+        } else {
+            let out_ch = if p.channels > 0 {
+                p.channels.min(max_ch)
+            } else {
+                max_ch
+            };
+            let br = if out_ch <= 2 { "192k" } else { "384k" };
+            a.extend([
+                s("-c:a"),
+                s("aac"),
+                s("-ac"),
+                out_ch.to_string(),
+                s("-b:a"),
+                s(br),
+            ]);
+        }
+    }
+    let vod = p.duration > 0.0;
+    if start_sec > 0 {
+        a.extend([s("-output_ts_offset"), start_sec.to_string()]);
+    }
+    a.extend([s("-f"), s("hls"), s("-hls_time"), SEG_DUR.to_string()]);
+    if !vod {
+        a.extend([s("-hls_init_time"), s("1")]);
+    }
+    let m3u8_name = if vod {
+        format!("p_{}.m3u8", start_seg)
+    } else {
+        s("index.m3u8")
+    };
+    a.extend([
+        s("-hls_list_size"),
+        s("0"),
+        s("-hls_segment_type"),
+        s("mpegts"),
+        s("-hls_flags"),
+        s("temp_file+independent_segments"),
+        s("-hls_playlist_type"),
+        s("event"),
+        s("-start_number"),
+        start_seg.to_string(),
+        s("-hls_segment_filename"),
+        dir.join("seg%d.ts").to_string_lossy().into_owned(),
+        dir.join(m3u8_name).to_string_lossy().into_owned(),
+    ]);
+    a
+}
+
+fn spawn_ffmpeg(app: &Shared, args: &[String]) -> Option<tokio::process::Child> {
+    Command::new(&app.cfg.ffmpeg)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()
+}
+
+/// Watch a hardware-encoded job: if ffmpeg exits or no segment of the current encode
+/// run appears within HW_FALLBACK_SECS, restart the job with libx264 and make later
+/// jobs use libx264 too.
+fn watch_hw_encoder(app: &Shared, id: &str) {
+    let app = app.clone();
+    let id = id.to_string();
+    tokio::spawn(async move {
+        let t0 = Instant::now();
+        let limit = Duration::from_secs(HW_FALLBACK_SECS);
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut jobs = app.jobs.lock().await;
+            let Some(j) = jobs.get_mut(&id) else { return };
+            if j.fell_back || !is_hw_encoder(&j.encoder_used) {
+                return;
+            }
+            let produced = j.dir.join(format!("seg{}.ts", j.encode_start_seg)).exists()
+                || (j.encode_start_seg == 0 && segments(&j.dir) > 0);
+            if produced {
+                // Hardware works for this run; stop watching until the next restart.
+                return;
+            }
+            let exited = match j.child.as_mut() {
+                Some(c) => matches!(c.try_wait(), Ok(Some(_))),
+                None => true,
+            };
+            if !exited && t0.elapsed() < limit {
+                continue;
+            }
+            if let Some(c) = j.child.as_mut() {
+                let _ = c.kill().await;
+            }
+            let start = j.encode_start_seg;
+            // Drop partial output of the failed run but keep finished segments.
+            if let Ok(mut rd) = tokio::fs::read_dir(&j.dir).await {
+                while let Ok(Some(e)) = rd.next_entry().await {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    if n.ends_with(".tmp") || n.starts_with("p_") || n == "index.m3u8" {
+                        let _ = tokio::fs::remove_file(e.path()).await;
+                    }
+                }
+            }
+            let src = local_src(&app, &j.token);
+            let args = ffmpeg_args(&app.cfg, &j.probe, "libx264", &src, &j.dir, &j.query, start);
+            j.child = spawn_ffmpeg(&app, &args);
+            j.encoder_used = "libx264".into();
+            j.fell_back = true;
+            j.last_restart = Instant::now();
+            app.hw_disabled.store(true, Ordering::Relaxed);
+            log_warn(&format!(
+                "job {} hardware encoder {} ({}), fell back to libx264; later jobs use libx264",
+                id,
+                app.cfg.encoder,
+                if exited {
+                    "failed to start or exited"
+                } else {
+                    "no segment in time"
+                }
+            ));
+            return;
+        }
+    });
+}
+
+pub(super) fn segments(dir: &Path) -> usize {
+    if dir.join("seg0.ts").exists() {
+        return 1;
+    }
+    std::fs::read_to_string(dir.join("index.m3u8"))
+        .map(|t| t.matches("#EXTINF").count())
+        .unwrap_or(0)
+}
+
+fn parse_seg_num(name: &str) -> Option<usize> {
+    name.strip_prefix("seg")?.strip_suffix(".ts")?.parse().ok()
+}
+
+fn encode_head(dir: &Path, start_seg: usize) -> usize {
+    let mut m = start_seg;
+    while dir.join(format!("seg{}.ts", m)).exists() {
+        m += 1;
+    }
+    m.saturating_sub(1).max(start_seg)
+}
+
+pub(super) fn build_vod_playlist(duration: f64, prefix: &str) -> String {
+    let seg_f = SEG_DUR as f64;
+    let total = (duration / seg_f).ceil().max(1.0) as usize;
+    let mut out = String::with_capacity(total * 32 + 160);
+    out.push_str("#EXTM3U\n#EXT-X-VERSION:3\n");
+    out.push_str(&format!("#EXT-X-TARGETDURATION:{}\n", SEG_DUR));
+    out.push_str(
+        "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n",
+    );
+    for i in 0..total {
+        let d = if i + 1 == total {
+            let rem = duration - (i as f64) * seg_f;
+            if rem > 0.05 && rem <= seg_f {
+                rem
+            } else {
+                seg_f
+            }
+        } else {
+            seg_f
+        };
+        out.push_str(&format!("#EXTINF:{:.3},\n{}seg{}.ts\n", d, prefix, i));
+    }
+    out.push_str("#EXT-X-ENDLIST\n");
+    out
+}
+
+pub async fn kill_job(app: &Shared, id: &str, why: &str) {
+    let job = app.jobs.lock().await.remove(id);
+    if let Some(mut j) = job {
+        if let Some(c) = j.child.as_mut() {
+            let _ = c.kill().await;
+        }
+        app.tokens.lock().await.remove(&j.token);
+        let _ = tokio::fs::remove_dir_all(&j.dir).await;
+        log(&format!("job {} {}", id, why));
+    }
+}
+
+/// Start (or reuse) a conversion of `url`, stored under `id`.
+pub(super) async fn start_job(app: &Shared, id: &str, url: &str, query: &str) -> PathBuf {
+    {
+        let mut jobs = app.jobs.lock().await;
+        if let Some(j) = jobs.get_mut(id) {
+            j.touched = Instant::now();
+            return j.dir.clone();
+        }
+    }
+    let dir = app.cfg.cache.join(id);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    let token = register_token(app, url.to_string()).await;
+    let t0 = Instant::now();
+    let p = ffprobe_json(app, &token)
+        .await
+        .map(|v| summarize(&v))
+        .unwrap_or_default();
+    log(&format!(
+        "job {} probe {:.1}s ok={} video={} {}w audio={} {}ch -> video {}, audio {}",
+        id,
+        t0.elapsed().as_secs_f32(),
+        p.ok,
+        if p.vcodec.is_empty() { "?" } else { &p.vcodec },
+        p.width,
+        if p.acodec.is_empty() {
+            "none"
+        } else {
+            &p.acodec
+        },
+        p.channels,
+        if video_copy_ok(&p, app.cfg.max_width) {
+            "copy"
+        } else {
+            "transcode"
+        },
+        if audio_copy_ok(&p) { "copy" } else { "aac" }
+    ));
+    let src = local_src(app, &token);
+    let encoder = pick_encoder(app);
+    let copy_v = video_copy_ok(&p, app.cfg.max_width);
+    let args = ffmpeg_args(&app.cfg, &p, &encoder, &src, &dir, query, 0);
+    let child = spawn_ffmpeg(app, &args);
+    let watch = is_hw_encoder(&encoder) && !copy_v;
+    app.jobs.lock().await.insert(
+        id.to_string(),
+        Job {
+            token,
+            dir: dir.clone(),
+            child,
+            touched: Instant::now(),
+            query: query.to_string(),
+            encoder_used: encoder,
+            fell_back: !watch,
+            probe: p,
+            encode_start_seg: 0,
+            last_restart: Instant::now(),
+            seek_lock: Arc::new(Mutex::new(())),
+            pending_seek: Arc::new(AtomicUsize::new(usize::MAX)),
+        },
+    );
+    if watch {
+        watch_hw_encoder(app, id);
+    }
+    dir
+}
+
+pub(super) async fn wait_playlist(dir: &Path, max: Duration) -> String {
+    let t0 = Instant::now();
+    loop {
+        if segments(dir) >= 1 || t0.elapsed() > max {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::fs::read_to_string(dir.join("index.m3u8"))
+        .await
+        .unwrap_or_default()
+}
+
+pub(super) fn m3u8(body: String) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+// ---------- Roku route ----------
+
+pub async fn kill_all_jobs(app: &Shared, why: &str) {
+    let ids: Vec<String> = app.jobs.lock().await.keys().cloned().collect();
+    for id in ids {
+        kill_job(app, &id, why).await;
+    }
+}
+
+pub(super) async fn serve_file(app: &Shared, id: &str, name: &str) -> Response {
+    if name.contains("..")
+        || name.contains('/')
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (dir, seek_lock, pending_seek, vod) = {
+        let mut jobs = app.jobs.lock().await;
+        match jobs.get_mut(id) {
+            Some(j) => {
+                j.touched = Instant::now();
+                (
+                    j.dir.clone(),
+                    j.seek_lock.clone(),
+                    j.pending_seek.clone(),
+                    j.probe.duration > 0.0,
+                )
+            }
+            None => return StatusCode::NOT_FOUND.into_response(),
+        }
+    };
+    let path = dir.join(name);
+    if !path.exists() && vod {
+        if let Some(req_seg) = parse_seg_num(name) {
+            let need_seek = {
+                let mut jobs = app.jobs.lock().await;
+                if let Some(j) = jobs.get_mut(id) {
+                    let head = encode_head(&j.dir, j.encode_start_seg);
+                    let exited = j
+                        .child
+                        .as_mut()
+                        .map(|c| matches!(c.try_wait(), Ok(Some(_))))
+                        .unwrap_or(true);
+                    req_seg < j.encode_start_seg || req_seg > head + SEEK_AHEAD_SEGS || exited
+                } else {
+                    false
+                }
+            };
+            if need_seek {
+                pending_seek.store(req_seg, Ordering::SeqCst);
+                let _guard = seek_lock.lock().await;
+                if !path.exists() {
+                    let last = app.jobs.lock().await.get(id).map(|j| j.last_restart);
+                    if let Some(lr) = last {
+                        let min_gap = Duration::from_millis(SEEK_DEBOUNCE_MS);
+                        if lr.elapsed() < min_gap {
+                            tokio::time::sleep(min_gap - lr.elapsed()).await;
+                        }
+                    }
+                    if pending_seek.load(Ordering::SeqCst) == req_seg && !path.exists() {
+                        let mut jobs = app.jobs.lock().await;
+                        if let Some(j) = jobs.get_mut(id) {
+                            let head = encode_head(&j.dir, j.encode_start_seg);
+                            let exited = j
+                                .child
+                                .as_mut()
+                                .map(|c| matches!(c.try_wait(), Ok(Some(_))))
+                                .unwrap_or(true);
+                            if req_seg < j.encode_start_seg
+                                || req_seg > head + SEEK_AHEAD_SEGS
+                                || exited
+                            {
+                                if let Some(c) = j.child.as_mut() {
+                                    let _ = c.kill().await;
+                                }
+                                let src = local_src(app, &j.token);
+                                let mut enc = j.encoder_used.clone();
+                                if is_hw_encoder(&enc) && app.hw_disabled.load(Ordering::Relaxed) {
+                                    enc = "libx264".into();
+                                    j.fell_back = true;
+                                }
+                                let args = ffmpeg_args(
+                                    &app.cfg, &j.probe, &enc, &src, &j.dir, &j.query, req_seg,
+                                );
+                                j.child = spawn_ffmpeg(app, &args);
+                                j.encoder_used = enc.clone();
+                                if is_hw_encoder(&enc)
+                                    && !video_copy_ok(&j.probe, app.cfg.max_width)
+                                {
+                                    j.fell_back = false;
+                                    watch_hw_encoder(app, id);
+                                }
+                                j.encode_start_seg = req_seg;
+                                j.last_restart = Instant::now();
+                                j.touched = Instant::now();
+                                log(&format!(
+                                    "job {} seek -> seg{} ({}s)",
+                                    id,
+                                    req_seg,
+                                    req_seg as u64 * SEG_DUR
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let t0 = Instant::now();
+    while !path.exists() && t0.elapsed() < Duration::from_secs(25) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    match tokio::fs::read(&path).await {
+        Ok(d) => {
+            let ct = if name.ends_with(".m3u8") {
+                "application/vnd.apple.mpegurl"
+            } else {
+                "video/mp2t"
+            };
+            ([(header::CONTENT_TYPE, ct)], d).into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+pub async fn reaper(app: Shared) {
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    let mut cycle: u64 = 0;
+    loop {
+        tick.tick().await;
+        cycle = cycle.wrapping_add(1);
+        let idle = Duration::from_secs(app.cfg.idle_sec);
+        let stale: Vec<String> = {
+            let jobs = app.jobs.lock().await;
+            jobs.iter()
+                .filter(|(_, j)| j.touched.elapsed() > idle)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        for id in stale {
+            kill_job(&app, &id, "idle timeout").await;
+        }
+        // Every ~5 minutes, evict idle archive/nzb/ftp entries & stale tokens
+        if cycle % 20 == 0 {
+            app.archives.evict_idle(&app.cfg.cache).await;
+            app.nzb.evict_idle().await;
+            app.ftp.evict_idle().await;
+            let active: std::collections::HashSet<String> = {
+                let jobs = app.jobs.lock().await;
+                jobs.values().map(|j| j.token.clone()).collect()
+            };
+            let mut toks = app.tokens.lock().await;
+            if toks.len() > active.len() + 64 {
+                toks.retain(|k, _| active.contains(k));
+            }
+            if let Some(ref t) = app.torrents {
+                t.enforce_cache_limit(None).await;
+            }
+        }
+        if app.jobs.lock().await.len() > app.cfg.max_transcodes {
+            log_warn("active transcode jobs exceed max_transcodes");
+        }
+    }
+}

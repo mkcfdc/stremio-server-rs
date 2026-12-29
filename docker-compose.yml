@@ -1,0 +1,32 @@
+services:
+  stremio:
+    image: ${STREMIO_RS_IMAGE:-ghcr.io/mkcfdc/stremio-server-rs:latest}
+    build:
+      context: .
+      target: cpu
+    restart: unless-stopped
+    # Host networking is required for Chromecast (mDNS) and DLNA (SSDP) discovery.
+    network_mode: host
+    environment:
+      STREMIO_RS_PORT: "11470"
+      STREMIO_RS_UPSTREAM: "none"
+      RUST_LOG: info
+    volumes:
+      - stremio-data:/root/.stremio-server
+    # GPU encoding (Intel/AMD): use the :gpu image, which includes the VAAPI drivers.
+    # The GPU is detected automatically at startup and falls back to libx264.
+    # image: ghcr.io/mkcfdc/stremio-server-rs:gpu
+    # build:
+    #   context: .
+    #   target: gpu
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # Find the render group ID with: stat -c %g /dev/dri/renderD128
+    # The default entrypoint grants access automatically. Set group_add if you
+    # run as an explicit user or use a read-only container filesystem.
+    # group_add:
+    #   - "109" # replace with the host's render group ID
+    stop_grace_period: 15s
+
+volumes:
+  stremio-data:

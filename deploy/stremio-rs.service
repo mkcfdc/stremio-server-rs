@@ -1,0 +1,39 @@
+[Unit]
+Description=stremio-rs: unofficial Rust Stremio-compatible streaming server (port 11470)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/stremio-rs/stremio-rs
+Environment=STREMIO_RS_PORT=11470
+Environment=STREMIO_RS_UPSTREAM=none
+Environment=STREMIO_RS_CACHE=/var/lib/stremio-rs
+Environment=HOME=/var/lib/stremio-rs
+Environment=XDG_CACHE_HOME=/var/lib/stremio-rs/.cache
+Environment=STREMIO_RS_FFMPEG=/usr/bin/ffmpeg
+Environment=STREMIO_RS_FFPROBE=/usr/bin/ffprobe
+Environment=STREMIO_RS_ENCODER=libx264
+Environment=STREMIO_RS_MAX_TRANSCODES=4
+Environment=STREMIO_RS_PROXY_POLICY=open
+Environment=RUST_LOG=info
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillMode=mixed
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/stremio-rs /var/lib/stremio-rs.log
+RestrictSUIDSGID=true
+# Optional hardening: run as an unprivileged user that owns the data directory.
+# User=stremio-rs
+# Group=stremio-rs
+# SupplementaryGroups=render video
+# Logs contain structured levels, job ids, codecs and timings only; URLs are redacted.
+StandardOutput=append:/var/lib/stremio-rs.log
+StandardError=append:/var/lib/stremio-rs.log
+
+[Install]
+WantedBy=multi-user.target

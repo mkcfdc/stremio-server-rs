@@ -1,0 +1,284 @@
+# stremio-server-rs
+
+An unofficial, independent Rust implementation of the Stremio streaming server protocol. One binary, `stremio-rs`, speaks the HTTP API of the official Stremio streaming server v4.23.0, so the Stremio apps (Android, Android TV, desktop and web) can use it as their streaming server. It also serves a Roku-friendly MPEG-TS HLS route, `/roku.m3u8`.
+
+> **Disclaimer:** This project is unofficial and independent. It is **not affiliated with, endorsed by, or sponsored by Stremio**. "Stremio" is a trademark of its respective owners and is used here only to describe compatibility. No Stremio code or assets are included in this repository.
+
+The server reports `serverVersion` as `4.23.0-rs` in `GET /settings` so clients can tell it apart from the official build.
+
+## Features
+
+- **Drop-in protocol compatibility** with streaming server v4.23.0: settings, heartbeat, stats, torrents, HLS conversion, subtitles, archives, FTP, Usenet (NZB), casting and the HTTP proxy. See [API-MAP.md](API-MAP.md).
+- **Native BitTorrent streaming** with [`librqbit`](https://github.com/ikatson/rqbit): only the file being played is downloaded, HTTP Range requests are supported, and the next video file in a torrent is prefetched once playback passes 85% of the current one.
+- **HLS conversion** (`/hlsv2/*`): full-length VOD playlists with 2 s segments. Requesting a segment that is not encoded yet (a far seek) restarts ffmpeg at that point, so forward and backward seeks are fast.
+- **Roku route** (`/roku.m3u8`): a single muxed MPEG-TS HLS stream with a VOD playlist and the same instant seeking, for Roku clients that do not handle the separate audio and video renditions of `/hlsv2`.
+- **Hardware encoding** with VAAPI (AMD/Intel on Linux) and optional AMF (Windows, untested), with automatic fallback to libx264 if the hardware encoder fails or stalls.
+- **Subtitles**: fetch and convert SRT/VTT, list tracks, OpenSubtitles hash, embedded ASS and font extraction, and embedded-subtitle timing signatures for MKV and MP4.
+- **Archives, FTP and Usenet**: stream files from ZIP, TAR, TGZ, RAR and 7z archives, from FTP servers, and from NZB files over NNTP/NNTPS.
+- **Casting**: Chromecast discovery over mDNS and DLNA/UPnP discovery over SSDP, with playback control.
+- **Small footprint**: a few MB of resident memory when idle (see [Benchmarks](#benchmarks)).
+- **Docker images**: a small CPU-only image and a GPU (VAAPI) image, usable as a replacement for the official `stremio/server` container.
+- **Privacy-conscious logs**: structured logs with URLs redacted, so stream URLs and API keys are not written to logs.
+
+## Docker
+
+Two image variants are built from one [Dockerfile](Dockerfile):
+
+| Image tag | Contents |
+|---|---|
+| `:latest`, `:mini`, `:0.2.0` | CPU only (libx264). No VA drivers, Mesa or LLVM. About 87 MB. |
+| `:gpu`, `:0.2.0-gpu` | The same image plus VAAPI drivers: Mesa gallium for AMD and Intel iHD (Gen8+). Startup auto-detects the GPU and falls back to libx264. About 372 MB. |
+
+Both ship only `stremio-rs` and use the same minimal ffmpeg/ffprobe built from source (common video, audio and subtitle decoders including AV1 via dav1d, DTS and TrueHD; libx264, AAC and h264_vaapi encoders; HLS, MPEG-TS, MP4 and Matroska muxers; HTTPS), the official static 7-Zip (including RAR extraction), and yt-dlp run by a slimmed python3. The Intel i965 driver is not included; iHD covers Gen8 and newer.
+
+Linux amd64 is tested. The Dockerfile also builds natively on Linux arm64, but that has not been tested.
+
+### Quick start
+
+Images may not be published yet. Build from a checkout:
+
+```bash
+git clone https://github.com/mkcfdc/stremio-server-rs.git
+cd stremio-server-rs
+docker build --target cpu -t stremio-server-rs:latest .
+docker build --target gpu -t stremio-server-rs:gpu .
+```
+
+Run the CPU image with a published port:
+
+```bash
+docker run -d --name stremio-rs --restart unless-stopped \
+  -p 11470:11470 \
+  -v stremio-data:/root/.stremio-server \
+  stremio-server-rs:latest
+
+curl http://localhost:11470/health
+```
+
+Run the GPU image with the GPU passed through (host networking also enables casting discovery):
+
+```bash
+docker run -d --name stremio-rs --restart unless-stopped \
+  --network host \
+  --device /dev/dri:/dev/dri \
+  -v stremio-data:/root/.stremio-server \
+  stremio-server-rs:gpu
+```
+
+If images are published to GHCR, replace `stremio-server-rs:latest` / `stremio-server-rs:gpu` with `ghcr.io/mkcfdc/stremio-server-rs:latest` / `ghcr.io/mkcfdc/stremio-server-rs:gpu`.
+
+Set the streaming server URL in Stremio to `http://<host>:11470`, for example `http://192.168.1.10:11470`. To use casting with a published port, replace `-p 11470:11470` with `--network host`.
+
+The container initializes its data directory at startup and then drops privileges, running the server as UID/GID 10001. You can also pass `--user 10001:10001`, but then the data volume must already be writable by that user. The server has no authentication; only expose it on a trusted LAN or through a VPN or authenticating reverse proxy.
+
+### Compose
+
+[docker-compose.yml](docker-compose.yml) builds the CPU image and uses host networking for Chromecast (mDNS) and DLNA (SSDP) discovery.
+
+```bash
+docker compose up -d --build
+docker compose ps
+docker compose logs -f stremio
+```
+
+For GPU encoding, uncomment the `gpu` build target (or set `STREMIO_RS_IMAGE` to the gpu tag) and the `devices` section.
+
+### GPU (VAAPI)
+
+Only the `:gpu` image includes VA drivers (Mesa gallium for AMD, Intel iHD for Gen8+). The CPU image always uses libx264. With the GPU image, at startup the entrypoint checks for `/dev/dri/renderD*` and tries a one-frame H.264 VAAPI encode. If that succeeds, it uses `h264_vaapi`; otherwise it uses `libx264`. If the hardware encoder later fails at runtime, jobs fall back to libx264 (see [Encoders](#encoders)). The container log shows which encoder was selected.
+
+The default entrypoint gives the unprivileged service user access to the GPU device groups. If you run with a custom user or a read-only filesystem, add the host's render group yourself. Find its numeric ID with `stat -c %g /dev/dri/renderD128`, then use `--group-add <GID>` or uncomment `group_add` in Compose.
+
+Set `STREMIO_RS_ENCODER=libx264` or `STREMIO_RS_ENCODER=h264_vaapi` to override automatic detection. Use `STREMIO_RS_VAAPI_DEVICE` to select a specific device.
+
+### Docker environment variables
+
+All variables in [Environment variables](#environment-variables) work in Docker. These defaults differ or apply only to the container:
+
+| Variable | Docker default | Description |
+|---|---|---|
+| `STREMIO_RS_PORT` | `11470` | HTTP port |
+| `STREMIO_RS_BIND` | `0.0.0.0` | Bind address |
+| `STREMIO_RS_UPSTREAM` | `none` | Standalone mode |
+| `STREMIO_RS_CACHE` | `/root/.stremio-server/stremio-rs` | Exact directory for Rust settings and cache. If set, the server uses this path directly and clears stale subdirectories there on startup. |
+| `STREMIO_RS_FFMPEG` / `STREMIO_RS_FFPROBE` | `ffmpeg` / `ffprobe` | Media tool paths |
+| `STREMIO_RS_ENCODER` | Automatic | Video encoder; automatically selects VAAPI if a test encode succeeds, otherwise libx264 |
+| `STREMIO_RS_VAAPI_DEVICE` | `/dev/dri/renderD128` | VAAPI render node |
+| `STREMIO_RS_MAX_TRANSCODES` | `4` | Maximum concurrent conversions |
+| `STREMIO_RS_PROXY_POLICY` | `open` | Proxy restriction: `open`, `block-private`, or `allowlist` |
+| `STREMIO_RS_PROXY_ALLOWLIST` | *(empty)* | Comma-separated hostnames for `allowlist` |
+| `RUST_LOG` | `info` | Log level |
+| `APP_PATH` | `/root/.stremio-server` | Official image variable. Rust stores its data in `APP_PATH/stremio-rs`; mount a volume at `APP_PATH` if you change it. |
+| `SETTINGS_PATH` | `APP_PATH` | Official image variable for the directory containing `server-settings.json`, read during initial migration |
+| `FFMPEG_BIN` / `FFPROBE_BIN` | *(empty)* | Official aliases for the FFmpeg and FFprobe paths |
+| `PORT` | *(empty)* | Official alias for `STREMIO_RS_PORT` |
+| `CASTING_DISABLED` | `0` | Set to `1` to disable casting discovery. Unlike the official image, discovery is enabled by default. |
+| `NO_CORS` | *(empty)* | Accepted for compatibility. The Rust server already allows cross-origin requests. |
+
+Non-empty `STREMIO_RS_*` variables override the corresponding official aliases.
+
+### Migrating from stremio/server
+
+1. Stop and remove the old container, keeping its volume. Back up the volume first if desired.
+2. Start the new container with the same ports and the same volume. For Compose, replace `stremio/server` with the `stremio-server-rs` image.
+
+```bash
+docker stop stremio-server
+docker rm stremio-server
+
+docker run -d --name stremio-server --restart unless-stopped \
+  --network host \
+  -v <existing-volume-or-host-path>:/root/.stremio-server \
+  stremio-server-rs:latest
+```
+
+On first start, the container copies settings from the official `server-settings.json` into `stremio-rs/settings.json`. The original official files, downloads, and cache stay in place, so you can switch back to the old image. Settings changes made after migration are stored only in the Rust copy. Torrent data is downloaded again as needed.
+
+If the old container mounted the host's FFmpeg binaries (for example `-v /bin/ffmpeg:/bin/ffmpeg:ro`), remove those mounts and any `FFMPEG_BIN`/`FFPROBE_BIN` values that refer to them; host binaries may not run on Alpine, and the image includes its own. The official image disables casting by default, so also check existing `CASTING_DISABLED` settings. This server provides HTTP on 11470; the official HTTPS port 12470 is not provided.
+
+### Publishing images
+
+`ci/github-actions-docker.yml` builds, smoke-tests and pushes both the CPU and GPU images to GHCR. See [ci/README.md](ci/README.md) for how to enable it. The image includes 7-Zip's RAR decompression code under the license in `/usr/share/licenses/7zip/7-Zip-License.txt`. That code must not be used to develop a RAR (WinRAR) compatible archiver.
+
+## Building from source
+
+Requirements: Rust (1.85 or newer), and at runtime `ffmpeg` and `ffprobe` on `PATH` (plus `7z`/`7zz` for RAR and 7z archives and `yt-dlp` for `/yt`).
+
+```bash
+cargo build --release --locked
+./target/release/stremio-rs
+curl http://localhost:11470/health
+```
+
+Static Linux binary (musl):
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target x86_64-unknown-linux-musl
+```
+
+The lockfile pins some crates so the project also builds with Rust 1.85.
+
+### systemd
+
+[deploy/stremio-rs.service](deploy/stremio-rs.service) is a hardened example unit. [deploy/install-fedora.sh](deploy/install-fedora.sh) builds or installs the binary, creates a service user and installs that unit on Fedora.
+
+## Environment variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `STREMIO_RS_BIND` | `0.0.0.0` | Bind address |
+| `STREMIO_RS_PORT` | `11470` | HTTP listen port |
+| `STREMIO_RS_UPSTREAM` | `none` | Optional upstream fallback URL for unhandled routes (`none` / empty = standalone) |
+| `STREMIO_RS_CACHE` | `/var/lib/stremio-rs` | Cache & settings directory |
+| `STREMIO_RS_FFMPEG` | `ffmpeg` | Path to `ffmpeg` binary |
+| `STREMIO_RS_FFPROBE` | `ffprobe` | Path to `ffprobe` binary |
+| `STREMIO_RS_ENCODER` | `libx264` | Video encoder (`libx264`, `h264_vaapi`, `h264_amf`, or `auto`) |
+| `STREMIO_RS_HWDECODE` | `auto` | Hardware decoding for hardware encoders (`auto` or `none`) |
+| `STREMIO_RS_PRESET` | `ultrafast` | libx264 preset |
+| `STREMIO_RS_CRF` | `23` | libx264 CRF |
+| `STREMIO_RS_VAAPI_DEVICE` | `/dev/dri/renderD128` | VAAPI render node |
+| `STREMIO_RS_MAX_WIDTH` | `1280` | Max transcode width (clamped `320..=3840`) |
+| `STREMIO_RS_IDLE_SEC` | `180` | Idle HLS job timeout in seconds (clamped `15..=86400`) |
+| `STREMIO_RS_MAX_TRANSCODES` | `4` | Max concurrent HLS transcodes (clamped `1..=16`, returns 503 when full) |
+| `STREMIO_RS_MAX_BODY_BYTES` | `2097152` | Max HTTP request body size in bytes (clamped `64 KiB..=32 MiB`) |
+| `STREMIO_RS_TORRENTS` | `1` | Set `0` to disable the `librqbit` torrent engine |
+| `CASTING_DISABLED` | `0` | Set `1` to disable mDNS/SSDP casting discovery |
+| `STREMIO_RS_PROXY_POLICY` | `open` | Opt-in `/proxy` restriction: `open`, `block-private`, or `allowlist` |
+| `STREMIO_RS_PROXY_ALLOWLIST` | *(empty)* | Comma-separated allowed hostnames/suffixes when policy is `allowlist` |
+| `RUST_LOG` | `info` | Structured log level (`error`, `warn`, `info`, `debug`, `trace`); URLs are redacted |
+
+### Legacy `ROKU_RS_*` variables
+
+These are used when the matching `STREMIO_RS_*` variable is unset: `ROKU_RS_ENCODER`, `ROKU_RS_CACHE`, `ROKU_RS_FFMPEG`, `ROKU_RS_FFPROBE`, `ROKU_RS_VAAPI_DEVICE`, `ROKU_RS_HWDECODE`, `ROKU_RS_PRESET`, `ROKU_RS_CRF`, `ROKU_RS_MAX_WIDTH`, `ROKU_RS_IDLE_SEC`, `ROKU_RS_MAX_TRANSCODES`. `ROKU_RS_PORT` and `ROKU_RS_BIND` are ignored.
+
+## Encoders
+
+- `libx264` (default, CPU)
+- `h264_vaapi` for Linux AMD/Intel (VAAPI decode and scaling)
+- `h264_amf` for Windows AMD (lower priority, untested)
+- `auto` picks VAAPI on Linux when the VAAPI render node exists, AMF on Windows, otherwise libx264
+
+Hardware fallback: if a hardware encoder fails to start or exits before producing a segment, or produces no segment within 10 seconds, the job is restarted with libx264 at the same position, and later jobs (and later seek restarts) use libx264 for the rest of the process lifetime. This applies to both `/hlsv2` and `/roku.m3u8`. Jobs that copy the video do not use the encoder and are not affected.
+
+On Fedora, stock Mesa disables H.264/HEVC VA-API for some AMD GPUs; RPM Fusion's `mesa-va-drivers-freeworld` enables it.
+
+## Roku notes
+
+`/roku.m3u8` is served on the main port by the same job manager, encoder settings and concurrency limit as `/hlsv2`.
+
+- `GET /roku.m3u8?url=<http(s) stream URL>` (`mediaURL=` is also accepted).
+- `GET /s/<job>/<file>` serves playlist segments. Requesting a segment far ahead of (or behind) the encoder restarts ffmpeg at that point (`-ss`), so forward and backward seeks are fast.
+- `GET /stop` stops all jobs and deletes their cache. It answers `stopped <n>`.
+
+Behaviour:
+
+- Probes the source with ffprobe. If the probe fails, or no segment is produced, the route returns 422.
+- Copies video when it is H.264, 8-bit, and at most 1920 px wide. Otherwise transcodes to H.264, scaled to at most 1280 px wide.
+- Copies audio when it is AAC, AC3 or EAC3 with at most 6 channels (or as limited by the `audioCodecs` / `maxAudioChannels` query parameters). Otherwise converts to AAC.
+- Output is MPEG-TS HLS with a full-length VOD playlist (`#EXT-X-PLAYLIST-TYPE:VOD`).
+- Idle jobs are removed after 180 s. ffmpeg is killed on stop, idle cleanup and shutdown.
+- ffmpeg and ffprobe read the source through a local relay, so stream URLs never appear on a command line.
+
+A Roku channel points its conversions at `<server URL>/roku.m3u8`.
+
+## Benchmarks
+
+Measured against the official Node streaming server v4.23.0 on the same machine with the same synthetic inputs (3-run medians, CPU encoding). Full results and caveats are in [BENCHMARK.md](BENCHMARK.md).
+
+| Test | Node | Rust |
+|---|---:|---:|
+| `hlsv2` first segment, 1080p HEVC | 7.7 s | 1.0 s |
+| `hlsv2` first segment, 4K HEVC + TrueHD | 13.9 s | 1.5 s |
+| Roku route first segment, 1080p | 20.5 s | 0.8 s |
+| Roku route first segment, 4K | 45.8 s | 1.7 s |
+| Server memory under 4K load | about 121–129 MB | about 8 MB |
+| 2–3 conversions at once | fails (HTTP 500) | about 1.1 s each |
+
+## Known limits
+
+- `/nzb` has only been tested against a mock NNTP server, not a real Usenet provider.
+- Chromecast playback has not been tested end to end; only device discovery and status reads were checked.
+- `h264_amf` is untested, and VAAPI encoding has not been tested on real hardware.
+- Compatibility was checked against the Android apps' requests, but playback on a real Android device has not been retested.
+- There is no HTTPS listener (the official server's port 12470).
+
+## Module layout
+
+```text
+src/
+├── stremio_rs.rs          # Entry point, router, graceful SIGTERM shutdown
+├── config.rs              # Validated env config & opt-in /proxy security policy
+├── util.rs                # Structured RUST_LOG logger with URL redaction, query/hash helpers
+├── settings.rs            # /settings, /heartbeat, /stats.json, /network-info, /device-info, /health
+├── proxy.rs               # /src/:token relay, CORS, /proxy with ProxyPolicy enforcement
+├── routes.rs              # Subtitles, /opensubHash, /local-addon, /get-https, /hwaccel-profiler
+├── torrent_routes.rs      # Torrent route dispatchers
+├── extras.rs              # /tracks, /subtitles/*, /thumb.jpg, /yt/*
+├── ftp.rs                 # Pure-Rust async FTP streaming with Range support
+├── lz.rs                  # lz-string compressed query decoder
+├── samples.rs             # AV capability test samples
+├── castv2.rs              # Chromecast CastV2 TLS + protobuf client
+├── hls/                   # hlsv2 & Roku VOD HLS engine, probe cache, reaper, routes
+├── torrent/               # librqbit engine, file-focus streaming, next-episode prefetch
+├── archives/              # Streaming download + zip/tar/tgz/rar/7z extraction & Range streaming
+├── nzb/                   # NZB XML/yEnc parser, shared-TLS NNTP client, Range streaming
+├── subtitles/             # Matroska & MP4 subtitle timing signature inspector
+├── casting/               # mDNS/SSDP discovery & Chromecast/DLNA playback control
+└── tests/                 # Server & compatibility test suites
+```
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

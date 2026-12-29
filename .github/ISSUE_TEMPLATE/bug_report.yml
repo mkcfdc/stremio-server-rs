@@ -1,0 +1,46 @@
+name: Bug report
+description: Report a problem with stremio-rs
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not include API keys, stream URLs, add-on URLs or other secrets. Report security issues privately as described in SECURITY.md.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      placeholder: 0.2.0
+  - type: dropdown
+    id: install
+    attributes:
+      label: How is it installed?
+      options:
+        - Docker (CPU image)
+        - Docker (GPU image)
+        - systemd / native binary
+        - Built from source
+  - type: input
+    id: client
+    attributes:
+      label: Client
+      placeholder: e.g. Stremio Android TV, Stremio desktop, Roku channel
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant log lines (URLs are redacted by the server, but please double-check).
+      render: shell

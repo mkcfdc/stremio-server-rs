@@ -2526,30 +2526,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "stremio-server-rs"
-version = "0.3.0"
-dependencies = [
- "axum 0.7.9",
- "base64 0.22.1",
- "flate2",
- "futures-util",
- "librqbit",
- "regex",
- "reqwest 0.12.28",
- "ring",
- "rustls",
- "serde_json",
- "sha1",
- "tar",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "url",
- "webpki-roots",
- "zip",
-]
-
-[[package]]
 name = "rustc-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2956,6 +2932,32 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "stremio-server-rs"
+version = "0.3.0"
+dependencies = [
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "flate2",
+ "futures-util",
+ "hyper-util",
+ "librqbit",
+ "regex",
+ "reqwest 0.12.28",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "sha1",
+ "tar",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "url",
+ "webpki-roots",
+ "zip",
+]
 
 [[package]]
 name = "strsim"

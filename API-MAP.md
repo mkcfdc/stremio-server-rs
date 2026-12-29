@@ -14,7 +14,7 @@ Protocol notes describing the HTTP routes of the Stremio streaming server v4.23.
 | `/stats.json` | GET | All torrent engine stats | yes | **Native** (`librqbit`) |
 | `/network-info` | GET | LAN interfaces | no | **Native** |
 | `/device-info` | GET | Hardware acceleration availability | no | **Native** |
-| `/get-https` | GET | HTTPS certificate endpoint | no | **Native** (Node-compatible 500 when no cert) |
+| `/get-https` | GET | HTTPS certificate endpoint | no | **Native**: obtains the Stremio certificate, returns `{ipAddress, domain, port}`; Node-compatible 500 when no cert |
 | `/hwaccel-profiler` | GET | Hardware acceleration profiling (VAAPI check) | no | **Native** |
 | `/create` | GET, POST | Create torrent from `from` (magnet/URL/hash) or `blob` (base64 `.torrent`) | torrents | **Native** (`librqbit`) |
 | `/{infoHash}/create` | GET, POST | Create/load torrent engine with `peerSearch` trackers & `onlyFiles` selection | yes | **Native** (`librqbit`) |

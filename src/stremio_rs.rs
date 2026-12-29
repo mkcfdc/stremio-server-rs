@@ -21,6 +21,7 @@ mod samples;
 mod settings;
 #[path = "subtitles/mod.rs"]
 mod subtitle_sig;
+mod tls;
 mod torrent;
 mod torrent_routes;
 mod util;
@@ -56,6 +57,7 @@ pub struct App {
     pub hw_disabled: std::sync::atomic::AtomicBool,
     pub ftp: Arc<ftp::FtpManager>,
     pub seg_cache: hls::segcache::SegCache,
+    pub tls: Arc<tls::TlsManager>,
 }
 
 pub type Shared = Arc<App>;
@@ -100,7 +102,7 @@ fn build_router(app: Shared) -> Router {
         .route("/casting/convert", get(casting::casting_transcode))
         .route("/casting/:devID", get(casting::casting_device))
         .route("/casting/:devID/player", any(casting::casting_player))
-        .route("/get-https", get(routes::get_https))
+        .route("/get-https", get(tls::get_https))
         .route("/hwaccel-profiler", get(routes::hwaccel_profiler))
         .route("/proxy", get(proxy::proxy_query).head(proxy::proxy_query))
         .route("/proxy/", get(proxy::proxy_query).head(proxy::proxy_query))
@@ -404,6 +406,10 @@ async fn main() {
             cfg.segment_cache_max,
             cfg.segment_cache_ttl,
         ),
+        tls: Arc::new(tls::TlsManager::new(
+            tls::TlsConfig::from_env(),
+            cfg.cache.clone(),
+        )),
     });
     tokio::spawn(hls::reaper(app.clone()));
     tokio::spawn(hls::cache_worker(app.clone()));
@@ -424,10 +430,16 @@ async fn main() {
     ));
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let shutdown_app = app.clone();
+    let https_task = tokio::spawn(tls::serve_https(
+        app.clone(),
+        router.clone(),
+        shutdown_signal(),
+    ));
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("serve");
+    let _ = https_task.await;
     hls::kill_all_jobs(&shutdown_app, "shutdown").await;
     log("stremio-rs exited cleanly");
 }

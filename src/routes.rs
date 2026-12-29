@@ -4,7 +4,6 @@
 //! - GET /opensubHash (64-bit OpenSubtitles hash via HTTP Range)
 //! - GET /local-addon/* (manifest, catalog, meta, stream)
 //! - GET /casting, /casting/* (documented stub — no mDNS/SSDP Chromecast/DLNA stack)
-//! - GET /get-https (matches Node when no remote cert is configured)
 //! - GET /hwaccel-profiler (checks VAAPI device)
 //! - GET/HEAD /proxy, /proxy/* (HTTP stream proxy with Range & optional custom headers)
 
@@ -319,14 +318,6 @@ pub async fn local_addon_stream() -> Response {
 // ---------- /casting (documented stub) ----------
 
 // ---------- /get-https & /hwaccel-profiler ----------
-
-pub async fn get_https() -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Cannot get valid certificate",
-    )
-        .into_response()
-}
 
 pub async fn hwaccel_profiler(State(app): State<Shared>) -> Response {
     if Path::new(&app.cfg.vaapi_device).exists() {

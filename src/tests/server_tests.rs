@@ -63,6 +63,15 @@ async fn spawn_test_server_with(f: impl FnOnce(&mut Config)) -> (String, Shared,
         hw_disabled: std::sync::atomic::AtomicBool::new(false),
         ftp: ftp::FtpManager::new(),
         seg_cache: crate::hls::segcache::SegCache::open(&tmp, cache_max, cache_ttl),
+        tls: Arc::new(crate::tls::TlsManager::new(
+            crate::tls::TlsConfig {
+                enabled: false,
+                port: 0,
+                user_cert: None,
+                cert_endpoint: String::new(),
+            },
+            tmp.clone(),
+        )),
     });
     let router = build_router(app.clone());
     tokio::spawn(async move {

@@ -59,19 +59,24 @@ pub fn default_settings(cache: &Path) -> serde_json::Map<String, serde_json::Val
     map
 }
 
-pub(crate) fn base_url_from_headers(headers: &HeaderMap, port: u16) -> String {
+pub(crate) fn base_url_from_headers(headers: &HeaderMap, port: u16, secure: bool) -> String {
+    let scheme = if secure { "https" } else { "http" };
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
         let h = host.trim();
         if !h.is_empty() && !h.contains('/') && !h.contains(' ') {
-            return format!("http://{}", h);
+            return format!("{}://{}", scheme, h);
         }
     }
-    format!("http://127.0.0.1:{}", port)
+    format!("{}://127.0.0.1:{}", scheme, port)
 }
 
-pub async fn get_settings(State(app): State<Shared>, headers: HeaderMap) -> Response {
+pub async fn get_settings(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    secure: Option<axum::extract::Extension<crate::tls::SecureTransport>>,
+) -> Response {
     let values = app.settings.lock().await.clone();
-    let base_url = base_url_from_headers(&headers, app.cfg.port);
+    let base_url = base_url_from_headers(&headers, app.cfg.port, secure.is_some());
     Json(serde_json::json!({
         "options": [
             {"id": "localAddonEnabled", "label": "ENABLE_LOCAL_FILES_ADDON", "type": "checkbox"},

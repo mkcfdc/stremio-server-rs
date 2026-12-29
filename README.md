@@ -51,6 +51,7 @@ Run the CPU image with a published port:
 ```bash
 docker run -d --name stremio-rs --restart unless-stopped \
   -p 11470:11470 \
+  -p 12470:12470 \
   -v stremio-data:/root/.stremio-server \
   ghcr.io/mkcfdc/stremio-server-rs:latest
 
@@ -143,7 +144,7 @@ docker run -d --name stremio-server --restart unless-stopped \
 
 On first start, the container copies settings from the official `server-settings.json` into `stremio-rs/settings.json`. The original official files, downloads, and cache stay in place, so you can switch back to the old image. Settings changes made after migration are stored only in the Rust copy. Torrent data is downloaded again as needed.
 
-If the old container mounted the host's FFmpeg binaries (for example `-v /bin/ffmpeg:/bin/ffmpeg:ro`), remove those mounts and any `FFMPEG_BIN`/`FFPROBE_BIN` values that refer to them; host binaries may not run on Alpine, and the image includes its own. The official image disables casting by default, so also check existing `CASTING_DISABLED` settings. This server provides HTTP on 11470; the official HTTPS port 12470 is not provided.
+If the old container mounted the host's FFmpeg binaries (for example `-v /bin/ffmpeg:/bin/ffmpeg:ro`), remove those mounts and any `FFMPEG_BIN`/`FFPROBE_BIN` values that refer to them; host binaries may not run on Alpine, and the image includes its own. The official image disables casting by default, so also check existing `CASTING_DISABLED` settings. The HTTPS listener on 12470 is provided as well (see [HTTPS](#https)).
 
 ### Publishing images
 
@@ -178,6 +179,11 @@ The lockfile pins some crates so the project also builds with Rust 1.85.
 |---|---|---|
 | `STREMIO_RS_BIND` | `0.0.0.0` | Bind address |
 | `STREMIO_RS_PORT` | `11470` | HTTP listen port |
+| `STREMIO_RS_HTTPS` | `1` | Set `0` to disable the HTTPS listener on port 12470. `NO_HTTPS_SERVER=1` also disables it, as with the official server |
+| `STREMIO_RS_HTTPS_PORT` | `12470` | HTTPS listen port |
+| `STREMIO_RS_TLS_CERT` | *(empty)* | PEM certificate chain to serve instead of the Stremio-issued certificate (for example a Tailscale or personal-domain certificate). Must be set together with `STREMIO_RS_TLS_KEY` |
+| `STREMIO_RS_TLS_KEY` | *(empty)* | PEM private key for `STREMIO_RS_TLS_CERT` |
+| `STREMIO_RS_HTTPS_CERT_ENDPOINT` | `https://api.strem.io/api/certificateGet` | Certificate API used by `/get-https` |
 | `STREMIO_RS_UPSTREAM` | `none` | Optional upstream fallback URL for unhandled routes (`none` / empty = standalone) |
 | `STREMIO_RS_CACHE` | `/var/lib/stremio-rs` | Cache & settings directory |
 | `STREMIO_RS_FFMPEG` | `ffmpeg` | Path to `ffmpeg` binary |
@@ -202,6 +208,31 @@ The lockfile pins some crates so the project also builds with Rust 1.85.
 ### Legacy `ROKU_RS_*` variables
 
 These are used when the matching `STREMIO_RS_*` variable is unset: `ROKU_RS_ENCODER`, `ROKU_RS_CACHE`, `ROKU_RS_FFMPEG`, `ROKU_RS_FFPROBE`, `ROKU_RS_VAAPI_DEVICE`, `ROKU_RS_HWDECODE`, `ROKU_RS_PRESET`, `ROKU_RS_CRF`, `ROKU_RS_MAX_WIDTH`, `ROKU_RS_IDLE_SEC`, `ROKU_RS_MAX_TRANSCODES`. `ROKU_RS_PORT` and `ROKU_RS_BIND` are ignored.
+
+## HTTPS
+
+The server also listens for HTTPS on port 12470, like the official streaming server. It serves the same routes as HTTP. Browsers only allow `https://web.stremio.com` to talk to an HTTPS streaming server, so this listener is what lets the web app use a local server.
+
+### Stremio certificate (`/get-https`)
+
+`GET /get-https?authKey=<key>&ipAddress=<ipv4>` works as in the official server:
+
+1. The server asks `https://api.strem.io/api/certificateGet` for a certificate, sending the `ipAddress` and, if given, the `authKey`. The `authKey` is only forwarded to that API; it is never logged or saved.
+2. The API returns a certificate for `*.<id>.stremio.rocks`. The server answers `{"ipAddress": "...", "domain": "<ip-with-dashes>.<id>.stremio.rocks", "port": 12470}`. That domain resolves to the given IP, so `https://<domain>:12470` reaches this server with a certificate the browser trusts.
+3. The certificate and key are cached in `httpsCert.json` in the cache directory (readable only by the service user) and loaded again at startup. A certificate left by the official server in the parent of the cache directory is also picked up.
+4. While running, the server renews the cached certificate automatically, starting 14 days before it expires. If renewal fails it retries hourly and keeps serving the current certificate while it is still valid.
+
+If no certificate can be obtained, `/get-https` returns HTTP 500 with `Cannot get valid certificate`, as the official server does. Until a certificate is available, connections to the HTTPS port fail the TLS handshake. If the HTTPS listener is disabled, `port` in the reply is `0`.
+
+Stremio apps call `/get-https` when remote HTTPS connections are enabled in the streaming server settings. You can also call it yourself, for example `curl 'http://<host>:11470/get-https?ipAddress=192.168.1.10'`.
+
+### Your own certificate
+
+Set `STREMIO_RS_TLS_CERT` and `STREMIO_RS_TLS_KEY` to serve your own certificate, for example one issued by Tailscale (`tailscale cert <machine>.<tailnet>.ts.net`) or for your own domain. With a user certificate, `/get-https` does not contact the Stremio API and returns the certificate's DNS name as `domain`. Point the client at `https://<that name>:12470`; the name must resolve to the server and the certificate must be trusted by the client.
+
+### Docker
+
+The images expose 12470. With host networking it is available directly. With published ports add `-p 12470:12470`. The cached certificate lives in the data volume.
 
 ## Encoders
 
@@ -252,7 +283,6 @@ Measured against the official Node streaming server v4.23.0 on the same machine 
 - Chromecast playback has not been tested end to end; only device discovery and status reads were checked.
 - `h264_amf` is untested, and VAAPI encoding has not been tested on real hardware.
 - Compatibility was checked against the Android apps' requests, but playback on a real Android device has not been retested.
-- There is no HTTPS listener (the official server's port 12470).
 
 ## Module layout
 
@@ -262,8 +292,9 @@ src/
 ├── config.rs              # Validated env config & opt-in /proxy security policy
 ├── util.rs                # Structured RUST_LOG logger with URL redaction, query/hash helpers
 ├── settings.rs            # /settings, /heartbeat, /stats.json, /network-info, /device-info, /health
+├── tls.rs                 # HTTPS listener on 12470, /get-https certificate flow, certificate cache and renewal
 ├── proxy.rs               # /src/:token relay, CORS, /proxy with ProxyPolicy enforcement
-├── routes.rs              # Subtitles, /opensubHash, /local-addon, /get-https, /hwaccel-profiler
+├── routes.rs              # Subtitles, /opensubHash, /local-addon, /hwaccel-profiler
 ├── torrent_routes.rs      # Torrent route dispatchers
 ├── extras.rs              # /tracks, /subtitles/*, /thumb.jpg, /yt/*
 ├── ftp.rs                 # Pure-Rust async FTP streaming with Range support

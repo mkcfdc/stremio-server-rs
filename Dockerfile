@@ -124,6 +124,7 @@ ENV HOME=/home/stremio \
 WORKDIR /home/stremio
 VOLUME ["/root/.stremio-server"]
 EXPOSE 11470/tcp
+EXPOSE 12470/tcp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/docker-healthcheck.sh"]
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]

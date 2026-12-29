@@ -1,5 +1,9 @@
 # stremio-server-rs
 
+[![CI](https://github.com/mkcfdc/stremio-server-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mkcfdc/stremio-server-rs/actions/workflows/ci.yml)
+[![Docker images](https://github.com/mkcfdc/stremio-server-rs/actions/workflows/docker.yml/badge.svg?branch=main)](https://github.com/mkcfdc/stremio-server-rs/actions/workflows/docker.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+
 An unofficial, independent Rust implementation of the Stremio streaming server protocol. One binary, `stremio-rs`, speaks the HTTP API of the official Stremio streaming server v4.23.0, so the Stremio apps (Android, Android TV, desktop and web) can use it as their streaming server. It also serves a Roku-friendly MPEG-TS HLS route, `/roku.m3u8`.
 
 > **Disclaimer:** This project is unofficial and independent. It is **not affiliated with, endorsed by, or sponsored by Stremio**. "Stremio" is a trademark of its respective owners and is used here only to describe compatibility. No Stremio code or assets are included in this repository.
@@ -31,17 +35,15 @@ Two image variants are built from one [Dockerfile](Dockerfile):
 
 Both ship only `stremio-rs` and use the same minimal ffmpeg/ffprobe built from source (common video, audio and subtitle decoders including AV1 via dav1d, DTS and TrueHD; libx264, AAC and h264_vaapi encoders; HLS, MPEG-TS, MP4 and Matroska muxers; HTTPS), the official static 7-Zip (including RAR extraction), and yt-dlp run by a slimmed python3. The Intel i965 driver is not included; iHD covers Gen8 and newer.
 
-Linux amd64 is tested. The Dockerfile also builds natively on Linux arm64, but that has not been tested.
+Both images are published for Linux amd64 and arm64 in the [GitHub Container Registry](https://github.com/mkcfdc/stremio-server-rs/pkgs/container/stremio-server-rs). Every push to `main` and every version tag builds, smoke-tests and publishes both images.
 
 ### Quick start
 
-Images may not be published yet. Build from a checkout:
+Pull the published images:
 
 ```bash
-git clone https://github.com/mkcfdc/stremio-server-rs.git
-cd stremio-server-rs
-docker build --target cpu -t stremio-server-rs:latest .
-docker build --target gpu -t stremio-server-rs:gpu .
+docker pull ghcr.io/mkcfdc/stremio-server-rs:latest
+docker pull ghcr.io/mkcfdc/stremio-server-rs:gpu
 ```
 
 Run the CPU image with a published port:
@@ -50,7 +52,7 @@ Run the CPU image with a published port:
 docker run -d --name stremio-rs --restart unless-stopped \
   -p 11470:11470 \
   -v stremio-data:/root/.stremio-server \
-  stremio-server-rs:latest
+  ghcr.io/mkcfdc/stremio-server-rs:latest
 
 curl http://localhost:11470/health
 ```
@@ -62,10 +64,17 @@ docker run -d --name stremio-rs --restart unless-stopped \
   --network host \
   --device /dev/dri:/dev/dri \
   -v stremio-data:/root/.stremio-server \
-  stremio-server-rs:gpu
+  ghcr.io/mkcfdc/stremio-server-rs:gpu
 ```
 
-If images are published to GHCR, replace `stremio-server-rs:latest` / `stremio-server-rs:gpu` with `ghcr.io/mkcfdc/stremio-server-rs:latest` / `ghcr.io/mkcfdc/stremio-server-rs:gpu`.
+To build the images yourself instead:
+
+```bash
+git clone https://github.com/mkcfdc/stremio-server-rs.git
+cd stremio-server-rs
+docker build --target cpu -t ghcr.io/mkcfdc/stremio-server-rs:latest .
+docker build --target gpu -t ghcr.io/mkcfdc/stremio-server-rs:gpu .
+```
 
 Set the streaming server URL in Stremio to `http://<host>:11470`, for example `http://192.168.1.10:11470`. To use casting with a published port, replace `-p 11470:11470` with `--network host`.
 
@@ -138,7 +147,7 @@ If the old container mounted the host's FFmpeg binaries (for example `-v /bin/ff
 
 ### Publishing images
 
-`ci/github-actions-docker.yml` builds, smoke-tests and pushes both the CPU and GPU images to GHCR. See [ci/README.md](ci/README.md) for how to enable it. The image includes 7-Zip's RAR decompression code under the license in `/usr/share/licenses/7zip/7-Zip-License.txt`. That code must not be used to develop a RAR (WinRAR) compatible archiver.
+[`.github/workflows/docker.yml`](.github/workflows/docker.yml) builds, smoke-tests and pushes both the CPU and GPU images to GHCR on native runners for each architecture. Pull requests build and test both images without pushing them. The image includes 7-Zip's RAR decompression code under the license in `/usr/share/licenses/7zip/7-Zip-License.txt`. That code must not be used to develop a RAR (WinRAR) compatible archiver.
 
 ## Building from source
 

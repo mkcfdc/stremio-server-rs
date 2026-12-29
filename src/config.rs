@@ -137,6 +137,17 @@ fn is_non_public_v6(ip: Ipv6Addr) -> bool {
         || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
 }
 
+pub const DEFAULT_NZB_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+pub fn parse_nzb_max_bytes(value: &str) -> usize {
+    value
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_NZB_MAX_BYTES)
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub bind: String,
@@ -154,6 +165,7 @@ pub struct Config {
     pub idle_sec: u64,
     pub max_transcodes: usize,
     pub max_body_bytes: usize,
+    pub nzb_max_bytes: usize,
     pub proxy_policy: ProxyPolicy,
     /// Segment cache size cap in bytes; 0 disables the cache.
     pub segment_cache_max: u64,
@@ -223,6 +235,7 @@ impl Config {
                 .parse::<usize>()
                 .unwrap_or(2 * 1024 * 1024)
                 .clamp(64 * 1024, 32 * 1024 * 1024),
+            nzb_max_bytes: parse_nzb_max_bytes(&env_or("STREMIO_RS_NZB_MAX_BYTES", "")),
             proxy_policy: ProxyPolicy::from_env(),
             metrics: crate::monitor::parse_enabled(&env_or("STREMIO_RS_METRICS", "1")),
             segment_cache_max: crate::hls::segcache::parse_size(&env_or(

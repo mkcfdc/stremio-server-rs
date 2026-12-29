@@ -198,6 +198,7 @@ The lockfile pins some crates so the project also builds with Rust 1.85.
 | `STREMIO_RS_IDLE_SEC` | `180` | Idle HLS job timeout in seconds (clamped `15..=86400`) |
 | `STREMIO_RS_MAX_TRANSCODES` | `4` | Max concurrent HLS transcodes (clamped `1..=16`, returns 503 when full) |
 | `STREMIO_RS_MAX_BODY_BYTES` | `2097152` | Max HTTP request body size in bytes (clamped `64 KiB..=32 MiB`) |
+| `STREMIO_RS_NZB_MAX_BYTES` | `67108864` | Max request body size in bytes for NZB create and stream routes only (default 64 MiB). Other routes use `STREMIO_RS_MAX_BODY_BYTES`. Empty, invalid, or zero values use the default. |
 | `STREMIO_RS_SEGMENT_CACHE_MAX` | `5G` | Max disk space for converted segments in the cache directory's `.segcache` folder; bytes or K/M/G suffix, `0` disables |
 | `STREMIO_RS_SEGMENT_CACHE_TTL` | `24h` | Time since last use before a cached segment expires; seconds or s/m/h/d suffix, `0` means no expiry |
 | `STREMIO_RS_NNTP_HOST` | unset | Server-side NNTP provider host used when an NZB stream omits `servers` (private mode) |

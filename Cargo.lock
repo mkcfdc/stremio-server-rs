@@ -2956,6 +2956,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tower",
  "url",
  "webpki-roots",
  "zip",

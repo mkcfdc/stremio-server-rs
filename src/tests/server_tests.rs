@@ -38,6 +38,7 @@ pub(crate) async fn spawn_test_server_with(
         idle_sec: 60,
         max_transcodes: 4,
         max_body_bytes: 2 * 1024 * 1024,
+        nzb_max_bytes: crate::config::DEFAULT_NZB_MAX_BYTES,
         proxy_policy: ProxyPolicy::Open,
         metrics: true,
         segment_cache_max: 0,
@@ -1093,4 +1094,71 @@ done
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&bin);
     }
+}
+
+#[tokio::test]
+async fn nzb_routes_have_separate_configurable_body_limit() {
+    use crate::config::{parse_nzb_max_bytes, DEFAULT_NZB_MAX_BYTES};
+    assert_eq!(parse_nzb_max_bytes(""), 64 * 1024 * 1024);
+    assert_eq!(parse_nzb_max_bytes("invalid"), DEFAULT_NZB_MAX_BYTES);
+    assert_eq!(parse_nzb_max_bytes("0"), DEFAULT_NZB_MAX_BYTES);
+    assert_eq!(parse_nzb_max_bytes("3145728"), 3 * 1024 * 1024);
+
+    fn nzb(size: usize) -> bytes::Bytes {
+        let head = r#"<nzb><file subject='Test "movie.mkv" yEnc (1/1)'><segments><segment bytes="11" number="1">m1@t</segment></segments></file><!--"#;
+        let tail = "--></nzb>";
+        let mut xml = String::with_capacity(size);
+        xml.push_str(head);
+        xml.push_str(&" ".repeat(size - head.len() - tail.len()));
+        xml.push_str(tail);
+        bytes::Bytes::from(xml)
+    }
+
+    // Call the router directly so early rejections do not reset a TCP connection.
+    async fn post(app: &Shared, path: &str, body: bytes::Bytes) -> u16 {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .body(Body::from(body))
+            .unwrap();
+        build_router(app.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    let (base, app, tmp) = spawn_test_server().await;
+    let large = nzb(3 * 1024 * 1024);
+    let http = reqwest::Client::new();
+    for path in ["/nzb/create", "/nzb/create/large"] {
+        let r = http
+            .post(format!("{base}{path}"))
+            .body(large.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["files"][0]["name"], "movie.mkv");
+    }
+    assert_eq!(post(&app, "/settings", large.clone()).await, 413);
+
+    let (_, custom, tmp2) = spawn_test_server_with(|c| c.nzb_max_bytes = 3 * 1024 * 1024).await;
+    for path in ["/nzb/create", "/nzb/create/custom"] {
+        assert_eq!(post(&custom, path, large.clone()).await, 200, "{path}");
+        assert_eq!(
+            post(&custom, path, nzb(3 * 1024 * 1024 + 1)).await,
+            413,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        post(&custom, "/settings", bytes::Bytes::from_static(b"{}")).await,
+        200
+    );
+    let _ = std::fs::remove_dir_all(tmp);
+    let _ = std::fs::remove_dir_all(tmp2);
 }

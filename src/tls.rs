@@ -1163,6 +1163,7 @@ mod tls_integration_tests {
             idle_sec: 60,
             max_transcodes: 4,
             max_body_bytes: 2 * 1024 * 1024,
+            nzb_max_bytes: crate::config::DEFAULT_NZB_MAX_BYTES,
             proxy_policy: crate::config::ProxyPolicy::Open,
             metrics: true,
             segment_cache_max: 0,

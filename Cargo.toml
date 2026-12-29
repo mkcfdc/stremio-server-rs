@@ -43,3 +43,6 @@ panic = "abort"
 [[bin]]
 name = "stremio-rs"
 path = "src/stremio_rs.rs"
+
+[dev-dependencies]
+tower = { version = "0.5", default-features = false, features = ["util"] }

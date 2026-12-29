@@ -66,6 +66,27 @@ pub type Shared = Arc<App>;
 
 fn build_router(app: Shared) -> Router {
     let max_body = app.cfg.max_body_bytes;
+    // Route-specific limits run inside the global limit and override only these routes.
+    let nzb_router = Router::new()
+        .route(
+            "/nzb/create",
+            any(|s, q, h, b| nzb::nzb_create(s, None, q, h, b)),
+        )
+        .route(
+            "/nzb/create/:createKey",
+            any(|s, k, q, h, b| nzb::nzb_create(s, Some(k), q, h, b)),
+        )
+        .route(
+            "/nzb/stream",
+            get(|s, q, m, h| nzb::nzb_stream(s, None, q, m, h))
+                .head(|s, q, m, h| nzb::nzb_stream(s, None, q, m, h)),
+        )
+        .route(
+            "/nzb/stream/:key/:fileName",
+            get(|s, k, q, m, h| nzb::nzb_stream(s, Some(k), q, m, h))
+                .head(|s, k, q, m, h| nzb::nzb_stream(s, Some(k), q, m, h)),
+        )
+        .route_layer(DefaultBodyLimit::max(app.cfg.nzb_max_bytes));
     let router = Router::new()
         .route("/", get(routes::root_redirect))
         .route("/favicon.ico", get(extras::favicon))
@@ -279,25 +300,6 @@ fn build_router(app: Shared) -> Router {
             get(ftp::ftp_stream).head(ftp::ftp_stream),
         )
         .route("/ftp/:fileName", any(ftp::ftp_create_filename))
-        // NZB routes
-        .route(
-            "/nzb/create",
-            any(|s, q, h, b| nzb::nzb_create(s, None, q, h, b)),
-        )
-        .route(
-            "/nzb/create/:createKey",
-            any(|s, k, q, h, b| nzb::nzb_create(s, Some(k), q, h, b)),
-        )
-        .route(
-            "/nzb/stream",
-            get(|s, q, m, h| nzb::nzb_stream(s, None, q, m, h))
-                .head(|s, q, m, h| nzb::nzb_stream(s, None, q, m, h)),
-        )
-        .route(
-            "/nzb/stream/:key/:fileName",
-            get(|s, k, q, m, h| nzb::nzb_stream(s, Some(k), q, m, h))
-                .head(|s, k, q, m, h| nzb::nzb_stream(s, Some(k), q, m, h)),
-        )
         // Torrent routes
         .route("/create", any(torrent_routes::torrent_create_generic))
         .route(
@@ -321,6 +323,7 @@ fn build_router(app: Shared) -> Router {
             .route("/metrics", any(monitor::disabled))
     };
     router
+        .merge(nzb_router)
         .layer(DefaultBodyLimit::max(max_body))
         .layer(axum::middleware::from_fn(proxy::cors))
         .with_state(app)

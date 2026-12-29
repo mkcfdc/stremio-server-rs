@@ -33,11 +33,67 @@ struct Index {
     bytes: u64,
 }
 
+/// Cache index whose size is mirrored into atomics whenever a guard is released.
+struct IndexStore {
+    mutex: Mutex<Index>,
+    entries: AtomicU64,
+    bytes: AtomicU64,
+}
+
+struct IndexGuard<'a> {
+    store: &'a IndexStore,
+    guard: tokio::sync::MutexGuard<'a, Index>,
+}
+
+impl IndexStore {
+    fn new(idx: Index) -> Self {
+        Self {
+            entries: AtomicU64::new(idx.map.len() as u64),
+            bytes: AtomicU64::new(idx.bytes),
+            mutex: Mutex::new(idx),
+        }
+    }
+
+    async fn lock(&self) -> IndexGuard<'_> {
+        IndexGuard {
+            store: self,
+            guard: self.mutex.lock().await,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn hold(&self) -> tokio::sync::MutexGuard<'_, Index> {
+        self.mutex.lock().await
+    }
+}
+
+impl std::ops::Deref for IndexGuard<'_> {
+    type Target = Index;
+    fn deref(&self) -> &Index {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for IndexGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Index {
+        &mut self.guard
+    }
+}
+
+impl Drop for IndexGuard<'_> {
+    fn drop(&mut self) {
+        self.store
+            .entries
+            .store(self.guard.map.len() as u64, Ordering::Relaxed);
+        self.store.bytes.store(self.guard.bytes, Ordering::Relaxed);
+    }
+}
+
 pub struct SegCache {
     root: PathBuf,
     max_bytes: u64,
     ttl: Duration,
-    index: Mutex<Index>,
+    index: IndexStore,
     write_lock: Mutex<()>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
@@ -273,7 +329,7 @@ impl SegCache {
             root,
             max_bytes,
             ttl,
-            index: Mutex::new(idx),
+            index: IndexStore::new(idx),
             write_lock: Mutex::new(()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -478,11 +534,31 @@ impl SegCache {
         }
     }
 
+    pub(crate) fn try_size(&self) -> Option<(u64, u64)> {
+        let idx = match self.index.mutex.try_lock() {
+            Ok(idx) => return Some((idx.map.len() as u64, idx.bytes)),
+            Err(_) => (
+                self.index.entries.load(Ordering::Relaxed),
+                self.index.bytes.load(Ordering::Relaxed),
+            ),
+        };
+        Some(idx)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_for_test(&self) -> impl Sized + '_ {
+        self.index.hold().await
+    }
+
     pub async fn stats_json(&self) -> serde_json::Value {
         let (entries, bytes) = {
             let idx = self.index.lock().await;
-            (idx.map.len(), idx.bytes)
+            (idx.map.len() as u64, idx.bytes)
         };
+        self.stats_values(entries, bytes)
+    }
+
+    pub(crate) fn stats_values(&self, entries: u64, bytes: u64) -> serde_json::Value {
         let hits = self.hits.load(Ordering::Relaxed);
         let misses = self.misses.load(Ordering::Relaxed);
         serde_json::json!({

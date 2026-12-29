@@ -191,6 +191,21 @@ impl TorrentEngine {
         extra_trackers: &[String],
         only_files: Option<Vec<usize>>,
     ) -> Result<Arc<ManagedTorrent>, String> {
+        let result = self
+            .ensure_torrent_inner(info_hash, extra_trackers, only_files)
+            .await;
+        if result.is_err() {
+            crate::monitor::torrent_error();
+        }
+        result
+    }
+
+    async fn ensure_torrent_inner(
+        &self,
+        info_hash: &str,
+        extra_trackers: &[String],
+        only_files: Option<Vec<usize>>,
+    ) -> Result<Arc<ManagedTorrent>, String> {
         let ih = info_hash.to_ascii_lowercase();
         self.touch(&ih).await;
         if let Some(h) = self.find_handle(&ih) {
@@ -477,6 +492,26 @@ impl TorrentEngine {
             )
                 .into_response(),
         }
+    }
+
+    pub(crate) fn monitor_summary(&self) -> crate::monitor::TorrentSummary {
+        self.session.with_torrents(|iter| {
+            let mut sum = crate::monitor::TorrentSummary::default();
+            for (_, h) in iter {
+                let st = h.stats();
+                sum.total += 1;
+                if st.error.is_some() {
+                    sum.errors += 1;
+                }
+                if let Some(l) = st.live {
+                    sum.active += 1;
+                    sum.download_speed += l.download_speed.as_bytes();
+                    sum.upload_speed += l.upload_speed.as_bytes();
+                    sum.peers += u64::from(l.snapshot.peer_stats.live);
+                }
+            }
+            sum
+        })
     }
 
     pub fn all_stats_map(&self) -> serde_json::Map<String, serde_json::Value> {

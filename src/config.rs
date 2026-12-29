@@ -159,6 +159,8 @@ pub struct Config {
     pub segment_cache_max: u64,
     /// Segment cache TTL; zero means no time-based expiry.
     pub segment_cache_ttl: std::time::Duration,
+    /// Serve /status and /metrics.
+    pub metrics: bool,
 }
 
 impl Config {
@@ -222,6 +224,7 @@ impl Config {
                 .unwrap_or(2 * 1024 * 1024)
                 .clamp(64 * 1024, 32 * 1024 * 1024),
             proxy_policy: ProxyPolicy::from_env(),
+            metrics: crate::monitor::parse_enabled(&env_or("STREMIO_RS_METRICS", "1")),
             segment_cache_max: crate::hls::segcache::parse_size(&env_or(
                 "STREMIO_RS_SEGMENT_CACHE_MAX",
                 "5G",

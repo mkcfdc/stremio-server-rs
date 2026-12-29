@@ -440,6 +440,7 @@ fn spawn_ffmpeg(app: &Shared, args: &[String]) -> Option<tokio::process::Child> 
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
+        .map_err(|_| app.monitor.conversion_error())
         .ok()
 }
 
@@ -1088,6 +1089,14 @@ async fn compute_cache_key(
         &validators,
         &profile_string(app, p, encoder, query, route),
     ))
+}
+
+pub(crate) fn monitor_job_running(j: &mut Job) -> bool {
+    child_running(j)
+}
+
+pub(crate) fn monitor_video_copy(app: &crate::App, j: &Job) -> bool {
+    video_copy_ok(&j.probe, app.cfg.max_width)
 }
 
 fn child_running(j: &mut Job) -> bool {

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Monitoring endpoints: `GET /status` (compact JSON for Home Assistant) and `GET /metrics` (Prometheus text, `stremio_rs_*`). They expose only aggregate data and can be disabled with `STREMIO_RS_METRICS=0`.
 - HTTPS listener on port 12470, like the official streaming server, serving the same routes as HTTP. `/get-https` obtains and caches the Stremio certificate for `<ip-with-dashes>.<id>.stremio.rocks` and renews it automatically. `STREMIO_RS_TLS_CERT`/`STREMIO_RS_TLS_KEY` select a user-supplied certificate, `STREMIO_RS_HTTPS_PORT` changes the port, and `STREMIO_RS_HTTPS=0` or `NO_HTTPS_SERVER=1` disables the listener. `GET /settings` over HTTPS reports an `https://` `baseUrl`.
 - Persistent disk cache for converted HLS segments on `/hlsv2` and `/roku.m3u8`, bounded by `STREMIO_RS_SEGMENT_CACHE_MAX` (default 5 GiB, `0` disables) and `STREMIO_RS_SEGMENT_CACHE_TTL` (default 24 hours). Statistics are available at `/cache` and under `segmentCache` in `/stats.json`.
 

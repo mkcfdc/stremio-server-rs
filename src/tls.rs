@@ -147,6 +147,9 @@ impl std::fmt::Debug for StoredCert {
 #[derive(Debug, Default)]
 struct CertResolver {
     current: RwLock<Option<Arc<CertifiedKey>>>,
+    expires_at: std::sync::atomic::AtomicU64,
+    // 0 = starting/stopped, 1 = listening, 2 = failed
+    listener: std::sync::atomic::AtomicU8,
 }
 
 impl ResolvesServerCert for CertResolver {
@@ -255,12 +258,58 @@ impl TlsManager {
     }
 
     fn set_key(&self, ck: CertifiedKey) {
+        let expiry = ck
+            .end_entity_cert()
+            .ok()
+            .and_then(|c| cert_not_after(c.as_ref()))
+            .unwrap_or(0);
         if let Ok(mut g) = self.resolver.current.write() {
             *g = Some(Arc::new(ck));
+            self.resolver
+                .expires_at
+                .store(expiry, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn monitor_summary(&self) -> crate::monitor::HttpsSummary {
+        use std::sync::atomic::Ordering::Relaxed;
+        let r = &self.resolver;
+        let listener = r.listener.load(Relaxed);
+        let listening = listener == 1;
+        let (has_cert, expires_at) = r
+            .current
+            .try_read()
+            .map(|g| (g.is_some(), r.expires_at.load(Relaxed)))
+            .unwrap_or_else(|_| {
+                let e = r.expires_at.load(Relaxed);
+                (e > 0, e)
+            });
+        let state = if !self.cfg.enabled {
+            "disabled"
+        } else if listener == 2 {
+            "error"
+        } else if !listening {
+            "starting"
+        } else if !has_cert {
+            "waiting_for_certificate"
+        } else if expires_at > 0 && now_secs() > expires_at {
+            "expired"
+        } else {
+            "active"
+        };
+        crate::monitor::HttpsSummary {
+            state,
+            enabled: self.cfg.enabled,
+            listening,
+            expires_at,
         }
     }
 
     pub async fn set_listening_port(&self, port: Option<u16>) {
+        self.resolver.listener.store(
+            u8::from(port.is_some()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.state.lock().await.listening_port = port;
     }
 
@@ -273,8 +322,28 @@ impl TlsManager {
         cfg
     }
 
+    fn listener_failed(&self) {
+        self.resolver
+            .listener
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+        crate::monitor::https_error();
+    }
+
     /// Fetch a new certificate from the Stremio API, cache it and activate it.
     async fn fetch(
+        &self,
+        app: &Shared,
+        ip: Ipv4Addr,
+        auth_key: Option<&str>,
+    ) -> Result<StoredCert, String> {
+        let result = self.fetch_inner(app, ip, auth_key).await;
+        if result.is_err() {
+            crate::monitor::https_error();
+        }
+        result
+    }
+
+    async fn fetch_inner(
         &self,
         app: &Shared,
         ip: Ipv4Addr,
@@ -653,6 +722,48 @@ pub fn cert_dns_name(der: &[u8]) -> Option<String> {
     san.or(cn)
 }
 
+/// Extract the certificate's notAfter time from DER (UTCTime or GeneralizedTime).
+fn cert_not_after(der: &[u8]) -> Option<u64> {
+    let (tag, cs, ce, _) = der_tlv(der, 0)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let tbs = *der_children(der, cs, ce).first()?;
+    if tbs.0 != 0x30 {
+        return None;
+    }
+    let fields = der_children(der, tbs.1, tbs.2);
+    let idx = if fields.first()?.0 == 0xa0 { 4 } else { 3 };
+    let validity = *fields.get(idx)?;
+    if validity.0 != 0x30 {
+        return None;
+    }
+    let times = der_children(der, validity.1, validity.2);
+    let &(tag, s, e) = times.get(1)?;
+    let t = std::str::from_utf8(der.get(s..e)?).ok()?;
+    let (year, rest) = match tag {
+        0x17 if t.len() == 13 => {
+            let yy: u32 = t.get(..2)?.parse().ok()?;
+            (if yy >= 50 { 1900 + yy } else { 2000 + yy }, t.get(2..)?)
+        }
+        0x18 if t.len() == 15 => (t.get(..4)?.parse().ok()?, t.get(4..)?),
+        _ => return None,
+    };
+    if !t.is_ascii() {
+        return None;
+    }
+    parse_rfc3339(&format!(
+        "{:04}-{}-{}T{}:{}:{}{}",
+        year,
+        rest.get(0..2)?,
+        rest.get(2..4)?,
+        rest.get(4..6)?,
+        rest.get(6..8)?,
+        rest.get(8..10)?,
+        rest.get(10..)?
+    ))
+}
+
 // ---------- /get-https ----------
 
 fn cannot_get_certificate() -> Response {
@@ -756,6 +867,7 @@ pub async fn serve_https(
         return;
     }
     if tls.cfg.port == app.cfg.port {
+        tls.listener_failed();
         log_warn("HTTPS: port equals the HTTP port; listener not started");
         return;
     }
@@ -763,6 +875,7 @@ pub async fn serve_https(
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(e) => {
+            tls.listener_failed();
             log_warn(&format!("HTTPS: cannot bind {}: {}", addr, e));
             return;
         }
@@ -793,6 +906,7 @@ pub async fn serve_https(
             let Ok(Ok(stream)) =
                 tokio::time::timeout(Duration::from_secs(15), acceptor.accept(tcp)).await
             else {
+                crate::monitor::https_error();
                 return;
             };
             let io = hyper_util::rt::TokioIo::new(stream);
@@ -996,6 +1110,7 @@ mod tls_integration_tests {
             max_transcodes: 4,
             max_body_bytes: 2 * 1024 * 1024,
             proxy_policy: crate::config::ProxyPolicy::Open,
+            metrics: true,
             segment_cache_max: 0,
             segment_cache_ttl: Duration::from_secs(86400),
         };
@@ -1004,6 +1119,7 @@ mod tls_integration_tests {
             .build()
             .unwrap();
         Arc::new(crate::App {
+            monitor: crate::monitor::Monitor::new(&cfg),
             cfg,
             jobs: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             tokens: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1325,6 +1441,44 @@ mod tls_integration_tests {
         .unwrap();
         assert_eq!(v["domain"], "media.example.ts.net");
         assert_eq!(v["port"], https_port);
+        let monitor = https_client(&c, HOST)
+            .get(format!("https://{}:{}/status", HOST, https_port))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!monitor.contains(HOST));
+        assert!(!monitor.contains(&c.to_string_lossy().to_string()));
+        let monitor: serde_json::Value = serde_json::from_str(&monitor).unwrap();
+        assert_eq!(monitor["https"]["state"], "active");
+        assert_eq!(monitor["https"]["listening"], true);
+        assert_eq!(monitor["healthy"], true);
+        let remaining = monitor["https"]["certExpiresInSeconds"].as_u64().unwrap();
+        assert!((29 * 86400..=30 * 86400).contains(&remaining));
+        let metrics: String = reqwest::get(format!("http://127.0.0.1:{}/metrics", http_port))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(metrics.contains("stremio_rs_https_state{state=\"active\"} 1"));
+
+        // An expired certificate makes the server report itself unhealthy.
+        app.tls
+            .resolver
+            .expires_at
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let expired: serde_json::Value =
+            reqwest::get(format!("http://127.0.0.1:{}/status", http_port))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(expired["https"]["state"], "expired");
+        assert_eq!(expired["healthy"], false);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

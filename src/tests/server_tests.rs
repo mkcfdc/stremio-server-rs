@@ -15,7 +15,9 @@ async fn spawn_test_server() -> (String, Shared, PathBuf) {
     spawn_test_server_with(|_| {}).await
 }
 
-async fn spawn_test_server_with(f: impl FnOnce(&mut Config)) -> (String, Shared, PathBuf) {
+pub(crate) async fn spawn_test_server_with(
+    f: impl FnOnce(&mut Config),
+) -> (String, Shared, PathBuf) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let tmp = std::env::temp_dir().join(format!("stremio-rs-test-{}", random_token()));
@@ -37,6 +39,7 @@ async fn spawn_test_server_with(f: impl FnOnce(&mut Config)) -> (String, Shared,
         max_transcodes: 4,
         max_body_bytes: 2 * 1024 * 1024,
         proxy_policy: ProxyPolicy::Open,
+        metrics: true,
         segment_cache_max: 0,
         segment_cache_ttl: std::time::Duration::from_secs(86400),
     };
@@ -49,6 +52,7 @@ async fn spawn_test_server_with(f: impl FnOnce(&mut Config)) -> (String, Shared,
     let cache_max = cfg.segment_cache_max;
     let cache_ttl = cfg.segment_cache_ttl;
     let app: Shared = Arc::new(App {
+        monitor: crate::monitor::Monitor::new(&cfg),
         cfg,
         jobs: Mutex::new(HashMap::new()),
         tokens: Mutex::new(HashMap::new()),

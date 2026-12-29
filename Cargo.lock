@@ -2939,8 +2939,10 @@ version = "0.3.0"
 dependencies = [
  "axum 0.7.9",
  "base64 0.22.1",
+ "bytes",
  "flate2",
  "futures-util",
+ "http-body",
  "hyper-util",
  "librqbit",
  "regex",

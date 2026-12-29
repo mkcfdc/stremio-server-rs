@@ -22,6 +22,7 @@ The server reports `serverVersion` as `4.23.0-rs` in `GET /settings` so clients 
 - **Casting**: Chromecast discovery over mDNS and DLNA/UPnP discovery over SSDP, with playback control.
 - **Small footprint**: a few MB of resident memory when idle (see [Benchmarks](#benchmarks)).
 - **Docker images**: a small CPU-only image and a GPU (VAAPI) image, usable as a replacement for the official `stremio/server` container.
+- **Monitoring**: `/status` JSON and `/metrics` Prometheus endpoints for Home Assistant and other monitoring tools.
 - **Privacy-conscious logs**: structured logs with URLs redacted, so stream URLs and API keys are not written to logs.
 
 ## Docker
@@ -199,6 +200,7 @@ The lockfile pins some crates so the project also builds with Rust 1.85.
 | `STREMIO_RS_MAX_BODY_BYTES` | `2097152` | Max HTTP request body size in bytes (clamped `64 KiB..=32 MiB`) |
 | `STREMIO_RS_SEGMENT_CACHE_MAX` | `5G` | Max disk space for converted segments in the cache directory's `.segcache` folder; bytes or K/M/G suffix, `0` disables |
 | `STREMIO_RS_SEGMENT_CACHE_TTL` | `24h` | Time since last use before a cached segment expires; seconds or s/m/h/d suffix, `0` means no expiry |
+| `STREMIO_RS_METRICS` | `1` | Set `0` to disable the `/status` and `/metrics` monitoring endpoints |
 | `STREMIO_RS_TORRENTS` | `1` | Set `0` to disable the `librqbit` torrent engine |
 | `CASTING_DISABLED` | `0` | Set `1` to disable mDNS/SSDP casting discovery |
 | `STREMIO_RS_PROXY_POLICY` | `open` | Opt-in `/proxy` restriction: `open`, `block-private`, or `allowlist` |
@@ -233,6 +235,49 @@ Set `STREMIO_RS_TLS_CERT` and `STREMIO_RS_TLS_KEY` to serve your own certificate
 ### Docker
 
 The images expose 12470. With host networking it is available directly. With published ports add `-p 12470:12470`. The cached certificate lives in the data volume.
+
+## Monitoring and Home Assistant
+
+- `GET /status`: compact JSON, suitable for Home Assistant's RESTful sensor.
+- `GET /metrics`: the same data in Prometheus text format; every metric starts with `stremio_rs_`.
+
+Both endpoints are enabled by default on HTTP and HTTPS. Set `STREMIO_RS_METRICS=0` to disable them; they then return 404. They have no authentication, like the rest of the server, so keep the server on a trusted network. They return only aggregate numbers, booleans and fixed labels: no URLs, info hashes, titles, certificate names or file paths. Collection reads in-memory state and, on Linux, the process's own `/proc` files, without waiting for busy components.
+
+| JSON field | Prometheus metric | Meaning |
+|---|---|---|
+| `healthy` | `stremio_rs_up` | `false` if the enabled HTTPS listener failed to start or its certificate expired, or if process statistics cannot be read on Linux |
+| `version` | `stremio_rs_info{version}` | Server protocol version |
+| `uptimeSeconds` | `stremio_rs_uptime_seconds` | Seconds since start |
+| `streams.active`, `.direct` | `stremio_rs_streams_active{kind="direct"\|"hls"}` | Active direct streams plus active HLS sessions; `.direct` counts open torrent, proxy, archive, FTP, Usenet and casting streams |
+| `streams.total`, `.bytesSent`, `.sendSpeed` | `stremio_rs_streams_started_total`, `stremio_rs_stream_bytes_sent_total`, `stremio_rs_stream_send_bytes_per_second` | Direct streams started, bytes sent and recent send rate |
+| `torrents.enabled`, `.active`, `.total`, `.errors` | `stremio_rs_torrents_enabled`, `stremio_rs_torrents_active`, `stremio_rs_torrents`, `stremio_rs_torrents_failed` | Torrent engine state and live, loaded and currently failed torrents |
+| `torrents.downloadSpeed`, `.uploadSpeed`, `.peers` | `stremio_rs_torrent_download_bytes_per_second`, `stremio_rs_torrent_upload_bytes_per_second`, `stremio_rs_torrent_peers` | Combined torrent rates in bytes per second and connected peers |
+| `conversions.active`, `.hlsv2`, `.roku`, `.running` | `stremio_rs_conversions_active{route="hlsv2"\|"roku"}`, `stremio_rs_conversions_running` | HLS sessions retained until stopped or idle, and sessions whose ffmpeg process is running |
+| `encoder.current`, `.hardware`, `.hardwareFallback` | `stremio_rs_encoder_info{encoder}`, `stremio_rs_encoder_hardware`, `stremio_rs_encoder_hardware_fallback` | Encoder of the most recently used session (`copy` when video is remuxed), or the encoder for new sessions when idle; `hardwareFallback` stays true after a hardware encoder fails |
+| `process.cpuPercent`, `.cpuSeconds`, `.rssBytes` | `stremio_rs_process_cpu_percent`, `stremio_rs_process_cpu_seconds_total`, `stremio_rs_process_resident_memory_bytes` | Server process only, excluding ffmpeg; 100% CPU is one full core. Rates are refreshed at most once per second when polled |
+| `segmentCache.enabled`, `.entries`, `.bytes`, `.maxBytes`, `.hits`, `.misses`, `.hitRate` | `stremio_rs_segment_cache_enabled`, `stremio_rs_segment_cache_entries`, `stremio_rs_segment_cache_bytes`, `stremio_rs_segment_cache_max_bytes`, `stremio_rs_segment_cache_hits_total`, `stremio_rs_segment_cache_misses_total`, `stremio_rs_segment_cache_hit_ratio` | Same data as `/cache` and `segmentCache` in `/stats.json`; hit rate is from 0 to 1 |
+| `https.enabled`, `.state`, `.listening`, `.certExpiresAt`, `.certExpiresInSeconds` | `stremio_rs_https_enabled`, `stremio_rs_https_state{state}`, `stremio_rs_https_listening`, `stremio_rs_https_cert_expiry_timestamp_seconds`, `stremio_rs_https_cert_expires_in_seconds` | `state` is `disabled`, `starting`, `active`, `waiting_for_certificate`, `expired` or `error`. Expiry is Unix seconds; expiry values are 0 when unavailable |
+| `errors.total`, `.http4xx`, `.http5xx`, `.stream`, `.conversion`, `.torrent`, `.https` | `stremio_rs_errors_total`, `stremio_rs_errors_by_type_total{type}` | Counters since start. `total` excludes HTTP 4xx responses. Categories can overlap, for example a torrent failure that also returns HTTP 502 |
+
+Home Assistant configuration example:
+
+```yaml
+rest:
+  - resource: http://stremio.local:11470/status
+    scan_interval: 30
+    sensor:
+      - name: Stremio active streams
+        value_template: "{{ value_json.streams.active }}"
+      - name: Stremio torrent download
+        value_template: "{{ value_json.torrents.downloadSpeed }}"
+        unit_of_measurement: B/s
+      - name: Stremio memory
+        value_template: "{{ (value_json.process.rssBytes / 1048576) | round(1) }}"
+        unit_of_measurement: MiB
+    binary_sensor:
+      - name: Stremio healthy
+        value_template: "{{ 'ON' if value_json.healthy else 'OFF' }}"
+```
 
 ## Encoders
 
@@ -292,6 +337,7 @@ src/
 ├── config.rs              # Validated env config & opt-in /proxy security policy
 ├── util.rs                # Structured RUST_LOG logger with URL redaction, query/hash helpers
 ├── settings.rs            # /settings, /heartbeat, /stats.json, /network-info, /device-info, /health
+├── monitor.rs             # /status JSON and /metrics Prometheus monitoring
 ├── tls.rs                 # HTTPS listener on 12470, /get-https certificate flow, certificate cache and renewal
 ├── proxy.rs               # /src/:token relay, CORS, /proxy with ProxyPolicy enforcement
 ├── routes.rs              # Subtitles, /opensubHash, /local-addon, /hwaccel-profiler

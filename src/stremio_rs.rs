@@ -14,6 +14,7 @@ mod extras;
 mod ftp;
 mod hls;
 mod lz;
+mod monitor;
 mod nzb;
 mod proxy;
 mod routes;
@@ -58,13 +59,14 @@ pub struct App {
     pub ftp: Arc<ftp::FtpManager>,
     pub seg_cache: hls::segcache::SegCache,
     pub tls: Arc<tls::TlsManager>,
+    pub monitor: monitor::Monitor,
 }
 
 pub type Shared = Arc<App>;
 
 fn build_router(app: Shared) -> Router {
     let max_body = app.cfg.max_body_bytes;
-    Router::new()
+    let router = Router::new()
         .route("/", get(routes::root_redirect))
         .route("/favicon.ico", get(extras::favicon))
         .route("/heartbeat", get(settings::heartbeat))
@@ -304,7 +306,21 @@ fn build_router(app: Shared) -> Router {
         )
         .route("/:ih/:seg", any(torrent_routes::torrent_two_seg))
         .route("/:ih/:idx/:third", any(torrent_routes::torrent_three_seg))
-        .fallback(any(proxy::fallback))
+        .fallback(any(proxy::fallback));
+    let router = if app.cfg.metrics {
+        router
+            .route("/status", get(monitor::status))
+            .route("/metrics", get(monitor::metrics))
+            .layer(axum::middleware::from_fn_with_state(
+                app.clone(),
+                monitor::track_requests,
+            ))
+    } else {
+        router
+            .route("/status", any(monitor::disabled))
+            .route("/metrics", any(monitor::disabled))
+    };
+    router
         .layer(DefaultBodyLimit::max(max_body))
         .layer(axum::middleware::from_fn(proxy::cors))
         .with_state(app)
@@ -388,6 +404,7 @@ async fn main() {
     }
 
     let app: Shared = Arc::new(App {
+        monitor: crate::monitor::Monitor::new(&cfg),
         cfg: cfg.clone(),
         jobs: Mutex::new(HashMap::new()),
         tokens: Mutex::new(HashMap::new()),

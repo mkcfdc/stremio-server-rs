@@ -92,11 +92,34 @@ pub fn log_at(level: LogLevel, msg: &str) {
     if level > configured_level() {
         return;
     }
+    write_log(level, &redact_urls(msg));
+}
+
+/// Log only this server's own HTTPS address. All other URLs remain redacted.
+pub(crate) fn log_https_address(url: &str) {
+    if LogLevel::Info > configured_level() {
+        return;
+    }
+    let valid = url::Url::parse(url)
+        .map(|u| {
+            u.scheme() == "https"
+                && u.host_str().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && (u.path().is_empty() || u.path() == "/")
+                && u.query().is_none()
+                && u.fragment().is_none()
+        })
+        .unwrap_or(false);
+    let msg = format!("HTTPS: server address {}", url);
+    write_log(LogLevel::Info, &if valid { msg } else { redact_urls(&msg) });
+}
+
+fn write_log(level: LogLevel, safe: &str) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let safe = redact_urls(msg);
     eprintln!(
         "ts={} level={} target=stremio_rs msg={:?}",
         ts,

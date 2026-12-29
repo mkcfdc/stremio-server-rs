@@ -215,6 +215,10 @@ These are used when the matching `STREMIO_RS_*` variable is unset: `ROKU_RS_ENCO
 
 The server also listens for HTTPS on port 12470, like the official streaming server. It serves the same routes as HTTP. Browsers only allow `https://web.stremio.com` to talk to an HTTPS streaming server, so this listener is what lets the web app use a local server.
 
+### Finding your HTTPS address
+
+The official Stremio apps find the HTTPS address automatically through `/get-https`. To read it yourself, run `curl http://localhost:11470/status` and look at `https.url`, or check the server log for `HTTPS: server address ...`. The same address appears as the `url` label of `stremio_rs_https_info` on `/metrics`. Until the first Stremio certificate has been requested, `https.url` is `null`; open a Stremio app, or call `/get-https?ipAddress=<server IP>` once.
+
 ### Stremio certificate (`/get-https`)
 
 `GET /get-https?authKey=<key>&ipAddress=<ipv4>` works as in the official server:
@@ -241,7 +245,7 @@ The images expose 12470. With host networking it is available directly. With pub
 - `GET /status`: compact JSON, suitable for Home Assistant's RESTful sensor.
 - `GET /metrics`: the same data in Prometheus text format; every metric starts with `stremio_rs_`.
 
-Both endpoints are enabled by default on HTTP and HTTPS. Set `STREMIO_RS_METRICS=0` to disable them; they then return 404. They have no authentication, like the rest of the server, so keep the server on a trusted network. They return only aggregate numbers, booleans and fixed labels: no URLs, info hashes, titles, certificate names or file paths. Collection reads in-memory state and, on Linux, the process's own `/proc` files, without waiting for busy components.
+Both endpoints are enabled by default on HTTP and HTTPS. Set `STREMIO_RS_METRICS=0` to disable them; they then return 404. They have no authentication, like the rest of the server, so keep the server on a trusted network. They return aggregate numbers, booleans and fixed labels, plus this server's own HTTPS address. They do not include stream or add-on URLs, info hashes, titles or file paths. Collection reads in-memory state and, on Linux, the process's own `/proc` files, without waiting for busy components.
 
 | JSON field | Prometheus metric | Meaning |
 |---|---|---|
@@ -256,6 +260,7 @@ Both endpoints are enabled by default on HTTP and HTTPS. Set `STREMIO_RS_METRICS
 | `encoder.current`, `.hardware`, `.hardwareFallback` | `stremio_rs_encoder_info{encoder}`, `stremio_rs_encoder_hardware`, `stremio_rs_encoder_hardware_fallback` | Encoder of the most recently used session (`copy` when video is remuxed), or the encoder for new sessions when idle; `hardwareFallback` stays true after a hardware encoder fails |
 | `process.cpuPercent`, `.cpuSeconds`, `.rssBytes` | `stremio_rs_process_cpu_percent`, `stremio_rs_process_cpu_seconds_total`, `stremio_rs_process_resident_memory_bytes` | Server process only, excluding ffmpeg; 100% CPU is one full core. Rates are refreshed at most once per second when polled |
 | `segmentCache.enabled`, `.entries`, `.bytes`, `.maxBytes`, `.hits`, `.misses`, `.hitRate` | `stremio_rs_segment_cache_enabled`, `stremio_rs_segment_cache_entries`, `stremio_rs_segment_cache_bytes`, `stremio_rs_segment_cache_max_bytes`, `stremio_rs_segment_cache_hits_total`, `stremio_rs_segment_cache_misses_total`, `stremio_rs_segment_cache_hit_ratio` | Same data as `/cache` and `segmentCache` in `/stats.json`; hit rate is from 0 to 1 |
+| `https.url` | `stremio_rs_https_info{url}` | Full HTTPS address of this server; `null` in JSON, and no labeled metric, until the HTTPS listener has a certificate |
 | `https.enabled`, `.state`, `.listening`, `.certExpiresAt`, `.certExpiresInSeconds` | `stremio_rs_https_enabled`, `stremio_rs_https_state{state}`, `stremio_rs_https_listening`, `stremio_rs_https_cert_expiry_timestamp_seconds`, `stremio_rs_https_cert_expires_in_seconds` | `state` is `disabled`, `starting`, `active`, `waiting_for_certificate`, `expired` or `error`. Expiry is Unix seconds; expiry values are 0 when unavailable |
 | `errors.total`, `.http4xx`, `.http5xx`, `.stream`, `.conversion`, `.torrent`, `.https` | `stremio_rs_errors_total`, `stremio_rs_errors_by_type_total{type}` | Counters since start. `total` excludes HTTP 4xx responses. Categories can overlap, for example a torrent failure that also returns HTTP 502 |
 

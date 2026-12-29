@@ -10,7 +10,7 @@ Protocol notes describing the HTTP routes of the Stremio streaming server v4.23.
 | `/favicon.ico` | GET | Favicon | no | **Native** (204) |
 | `/heartbeat` | GET | Liveness (`{"success":true}`) | yes | **Native** |
 | `/health` | GET | Health check | no | **Native** |
-| `/status` | GET, HEAD | Aggregate server status as JSON for Home Assistant and other monitors; `stremio-rs` extension, disabled by `STREMIO_RS_METRICS=0` | no | **Native** |
+| `/status` | GET, HEAD | Aggregate server status and the server's HTTPS address as JSON for Home Assistant and other monitors; `stremio-rs` extension, disabled by `STREMIO_RS_METRICS=0` | no | **Native** |
 | `/metrics` | GET, HEAD | The same aggregate data in Prometheus text format (`stremio_rs_*`); see [Monitoring and Home Assistant](README.md#monitoring-and-home-assistant) | no | **Native** |
 | `/settings` | GET, POST | Server settings (`options`, `values`, `baseUrl`); persisted to `server-settings.json` & synced to torrent engine | yes | **Native** |
 | `/stats.json` | GET | All torrent engine stats | yes | **Native** (`librqbit`) |

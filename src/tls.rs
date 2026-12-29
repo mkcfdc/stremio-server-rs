@@ -150,6 +150,8 @@ struct CertResolver {
     expires_at: std::sync::atomic::AtomicU64,
     // 0 = starting/stopped, 1 = listening, 2 = failed
     listener: std::sync::atomic::AtomicU8,
+    domain: RwLock<Option<String>>,
+    port: std::sync::atomic::AtomicU16,
 }
 
 impl ResolvesServerCert for CertResolver {
@@ -207,7 +209,7 @@ impl TlsManager {
         if let Some((cert, key)) = &self.cfg.user_cert {
             match load_user_cert(cert, key) {
                 Ok((ck, domain)) => {
-                    self.set_key(ck);
+                    self.set_key(ck, domain.as_deref());
                     let mut st = self.state.lock().await;
                     st.source = Source::User;
                     st.user_domain = domain.clone();
@@ -242,7 +244,7 @@ impl TlsManager {
             }
             match certified_key(stored.cert.as_bytes(), stored.key.as_bytes()) {
                 Ok(ck) => {
-                    self.set_key(ck);
+                    self.set_key(ck, Some(&stored.domain));
                     let mut st = self.state.lock().await;
                     st.source = Source::Stremio;
                     st.stored = Some(stored.clone());
@@ -257,7 +259,32 @@ impl TlsManager {
         }
     }
 
-    fn set_key(&self, ck: CertifiedKey) {
+    fn address_for(&self, domain: &str) -> Option<String> {
+        if !self.cfg.enabled || domain.is_empty() || domain.starts_with('*') {
+            return None;
+        }
+        if !domain
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-' || c == b'_')
+        {
+            return None;
+        }
+        let actual = self
+            .resolver
+            .port
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let port = if actual != 0 { actual } else { self.cfg.port };
+        Some(format!("https://{}:{}", domain, port))
+    }
+
+    fn log_address(&self) {
+        let domain = self.resolver.domain.read().ok().and_then(|d| d.clone());
+        if let Some(url) = domain.as_deref().and_then(|d| self.address_for(d)) {
+            crate::util::log_https_address(&url);
+        }
+    }
+
+    fn set_key(&self, ck: CertifiedKey, domain: Option<&str>) {
         let expiry = ck
             .end_entity_cert()
             .ok()
@@ -265,6 +292,9 @@ impl TlsManager {
             .unwrap_or(0);
         if let Ok(mut g) = self.resolver.current.write() {
             *g = Some(Arc::new(ck));
+            if let Ok(mut d) = self.resolver.domain.write() {
+                *d = domain.map(str::to_string);
+            }
             self.resolver
                 .expires_at
                 .store(expiry, std::sync::atomic::Ordering::Relaxed);
@@ -297,15 +327,29 @@ impl TlsManager {
         } else {
             "active"
         };
+        let url = if listening && has_cert {
+            r.domain
+                .try_read()
+                .ok()
+                .and_then(|d| d.as_deref().and_then(|d| self.address_for(d)))
+        } else {
+            None
+        };
         crate::monitor::HttpsSummary {
             state,
             enabled: self.cfg.enabled,
             listening,
             expires_at,
+            url,
         }
     }
 
     pub async fn set_listening_port(&self, port: Option<u16>) {
+        if let Some(p) = port {
+            self.resolver
+                .port
+                .store(p, std::sync::atomic::Ordering::Relaxed);
+        }
         self.resolver.listener.store(
             u8::from(port.is_some()),
             std::sync::atomic::Ordering::Relaxed,
@@ -386,8 +430,17 @@ impl TlsManager {
         self.save(&stored).await;
         let mut st = self.state.lock().await;
         if st.source != Source::User {
-            self.set_key(ck);
+            self.set_key(ck, Some(&stored.domain));
             st.source = Source::Stremio;
+            // The listener may not be up yet; startup then logs the address.
+            if self
+                .resolver
+                .listener
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 1
+            {
+                self.log_address();
+            }
         }
         st.stored = Some(stored.clone());
         Ok(stored)
@@ -886,6 +939,7 @@ pub async fn serve_https(
         .unwrap_or(tls.cfg.port);
     tls.set_listening_port(Some(port)).await;
     log(&format!("HTTPS: listening on {}", addr));
+    tls.log_address();
     tokio::spawn(tls.clone().renewal_loop(app.clone()));
 
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls.server_config()));
@@ -1290,6 +1344,34 @@ mod tls_integration_tests {
         assert!(body.contains("SECRET-AUTH-KEY"));
         assert!(body.contains("\"ipAddress\":\"192.168.1.10\""));
 
+        let status: serde_json::Value =
+            reqwest::get(format!("http://127.0.0.1:{}/status", http_port))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        let expected = format!(
+            "https://192-168-1-10.519b6502d940.stremio.rocks:{}",
+            https_port
+        );
+        assert_eq!(status["https"]["url"], expected);
+        let metrics = reqwest::get(format!("http://127.0.0.1:{}/metrics", http_port))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            metrics
+                .lines()
+                .any(|l| l.starts_with("stremio_rs_https_info{")
+                    && l.contains(&format!("url={}{}{}", '"', expected, '"'))
+                    && l.ends_with(" 1")),
+            "{}",
+            metrics
+        );
+
         // Cached on disk, private, without the authKey.
         let cached = std::fs::read_to_string(cache.join(CERT_FILE)).unwrap();
         assert!(!cached.contains("SECRET-AUTH-KEY"));
@@ -1401,6 +1483,34 @@ mod tls_integration_tests {
         .unwrap();
         assert_eq!(v["domain"], "192-168-1-10.519b6502d940.stremio.rocks");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let status: serde_json::Value =
+            reqwest::get(format!("http://127.0.0.1:{}/status", http_port))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        let expected = format!(
+            "https://192-168-1-10.519b6502d940.stremio.rocks:{}",
+            https_port
+        );
+        assert_eq!(status["https"]["url"], expected);
+        let metrics = reqwest::get(format!("http://127.0.0.1:{}/metrics", http_port))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            metrics
+                .lines()
+                .any(|l| l.starts_with("stremio_rs_https_info{")
+                    && l.contains(&format!("url={}{}{}", '"', expected, '"'))
+                    && l.ends_with(" 1")),
+            "{}",
+            metrics
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1449,10 +1559,13 @@ mod tls_integration_tests {
             .text()
             .await
             .unwrap();
-        assert!(!monitor.contains(HOST));
         assert!(!monitor.contains(&c.to_string_lossy().to_string()));
         let monitor: serde_json::Value = serde_json::from_str(&monitor).unwrap();
         assert_eq!(monitor["https"]["state"], "active");
+        assert_eq!(
+            monitor["https"]["url"],
+            format!("https://{}:{}", HOST, https_port)
+        );
         assert_eq!(monitor["https"]["listening"], true);
         assert_eq!(monitor["healthy"], true);
         let remaining = monitor["https"]["certExpiresInSeconds"].as_u64().unwrap();
@@ -1465,6 +1578,21 @@ mod tls_integration_tests {
             .unwrap();
         assert!(metrics.contains("stremio_rs_https_state{state=\"active\"} 1"));
 
+        assert!(
+            metrics
+                .lines()
+                .any(|l| l.starts_with("stremio_rs_https_info{")
+                    && l.contains(&format!(
+                        "url={}https://{}:{}{}",
+                        char::from(34),
+                        HOST,
+                        https_port,
+                        char::from(34)
+                    ))
+                    && l.ends_with(" 1")),
+            "{}",
+            metrics
+        );
         // An expired certificate makes the server report itself unhealthy.
         app.tls
             .resolver

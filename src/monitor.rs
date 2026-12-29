@@ -1,6 +1,7 @@
 //! Lightweight, aggregate-only monitoring: GET /status and GET /metrics.
 //!
-//! Responses contain fixed labels, numbers and booleans only. Collection never
+//! Responses contain aggregate numbers, booleans and fixed labels only, plus the
+//! server's own HTTPS address so users can find it. Collection never
 //! waits for a lock: if a component is busy, its previous snapshot is reused.
 
 use crate::{settings::SERVER_VERSION, App, Config, Shared};
@@ -214,12 +215,13 @@ pub(crate) struct TorrentSummary {
     pub errors: u64,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub(crate) struct HttpsSummary {
     pub state: &'static str,
     pub enabled: bool,
     pub listening: bool,
     pub expires_at: u64,
+    pub url: Option<String>,
 }
 
 struct Snapshot {
@@ -451,6 +453,7 @@ impl Snapshot {
             "https": {
                 "enabled": self.https.enabled,
                 "state": self.https.state,
+                "url": self.https.url,
                 "listening": self.https.listening,
                 "certExpiresAt": self.https.expires_at,
                 "certExpiresInSeconds": self.cert_remaining,
@@ -655,6 +658,18 @@ impl Snapshot {
             "Current HTTPS state.",
             &[(format!("state=\"{}\"", self.https.state), 1)],
         );
+        let url_metrics: Vec<(String, u64)> = self
+            .https
+            .url
+            .iter()
+            .map(|u| (format!("url=\"{}\"", escape_label(u)), 1))
+            .collect();
+        p.labeled(
+            "https_info",
+            "gauge",
+            "HTTPS address of this server, when the HTTPS listener has a certificate.",
+            &url_metrics,
+        );
         p.one(
             "https_cert_expiry_timestamp_seconds",
             "gauge",
@@ -685,6 +700,12 @@ impl Snapshot {
         );
         p.0
     }
+}
+
+fn escape_label(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 fn b(v: bool) -> u8 {

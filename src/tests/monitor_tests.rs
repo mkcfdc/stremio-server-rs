@@ -62,6 +62,7 @@ async fn status_and_metrics_report_aggregates_without_private_data() {
     assert_eq!(initial["encoder"]["hardwareFallback"], false);
     assert_eq!(initial["https"]["state"], "disabled");
     assert_eq!(initial["https"]["certExpiresAt"], 0);
+    assert!(initial["https"]["url"].is_null());
     if cfg!(target_os = "linux") {
         assert!(initial["process"]["rssBytes"].as_u64().unwrap() > 0);
     }

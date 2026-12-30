@@ -456,6 +456,11 @@ impl RarArchive {
                 let (vol_idx, in_vol, slice) = match arc.locate(&app, &servers, cursor).await {
                     Ok(v) => v,
                     Err(e) => {
+                        crate::util::log_warn(&format!(
+                            "NZB: RAR stream interrupted offset={} error={:?}",
+                            cursor,
+                            super::diag::safe_text(&e)
+                        ));
                         return Some((
                             Err(std::io::Error::other(e)),
                             (arc, app, servers, cursor, 0),
@@ -485,10 +490,19 @@ impl RarArchive {
                             (arc, app, servers, cursor + n, remaining - n),
                         ))
                     }
-                    Err(e) => Some((
-                        Err(std::io::Error::other(e)),
-                        (arc, app, servers, cursor, 0),
-                    )),
+                    Err(e) => {
+                        crate::util::log_warn(&format!(
+                            "NZB: RAR stream interrupted volume={} file={:?} offset={} error={:?}",
+                            vol_idx,
+                            super::diag::safe_text(&vol_file.name),
+                            cursor,
+                            super::diag::safe_text(&e)
+                        ));
+                        Some((
+                            Err(std::io::Error::other(e)),
+                            (arc, app, servers, cursor, 0),
+                        ))
+                    }
                 }
             },
         );

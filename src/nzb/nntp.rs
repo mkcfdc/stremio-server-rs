@@ -328,8 +328,8 @@ pub(super) async fn fetch_segment(
     app.nzb
         .cache
         .get_or_fetch(message_id, Some(&cache_dir), || async move {
-            let mut last_err = String::from("no NNTP server succeeded");
-            for srv in &servers_owned {
+            let mut errors = Vec::new();
+            for (i, srv) in servers_owned.iter().enumerate() {
                 match pool.fetch_body(srv, &mid).await {
                     Ok(raw) => {
                         let seg = match decode_yenc_part(&raw) {
@@ -338,17 +338,33 @@ pub(super) async fn fetch_segment(
                                 file_size: part.file_size,
                                 offset: part.offset,
                             },
-                            Err(_) => CachedSegment {
-                                data: Bytes::from(raw),
-                                file_size: None,
-                                offset: None,
-                            },
+                            Err(e) if e == "not yEnc payload" => {
+                                crate::util::log_warn(
+                                    "NZB: NNTP 222 returned a non-yEnc article; using raw payload",
+                                );
+                                CachedSegment {
+                                    data: Bytes::from(raw),
+                                    file_size: None,
+                                    offset: None,
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("provider {}: NNTP 222, {}", i + 1, e);
+                                crate::util::log_warn(&format!("NZB: {}", msg));
+                                errors.push(msg);
+                                continue;
+                            }
                         };
                         return Ok(seg);
                     }
-                    Err(e) => last_err = e,
+                    Err(e) => {
+                        let msg = format!("provider {}: {}", i + 1, super::diag::safe_text(&e));
+                        crate::util::log_warn(&format!("NZB: NNTP fetch failed: {}", msg));
+                        errors.push(msg);
+                    }
                 }
             }
+            let last_err = errors.join("; ");
             Err(last_err)
         })
         .await

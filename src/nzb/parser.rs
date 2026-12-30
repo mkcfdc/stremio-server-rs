@@ -211,6 +211,7 @@ pub fn decode_yenc_part(raw: &[u8]) -> Result<YencPart, String> {
             continue;
         }
         if line.starts_with(b"=yend ") {
+            validate_yenc_end(line, &out, offset.is_some())?;
             break;
         }
         if !in_body {
@@ -239,6 +240,36 @@ pub fn decode_yenc_part(raw: &[u8]) -> Result<YencPart, String> {
         offset,
         name,
     })
+}
+
+fn validate_yenc_end(line: &[u8], data: &[u8], multipart: bool) -> Result<(), String> {
+    if let Some(size) = parse_yenc_u64(line, b"size=") {
+        if size != data.len() as u64 {
+            return Err(format!(
+                "yEnc size mismatch (expected {}, decoded {})",
+                size,
+                data.len()
+            ));
+        }
+    }
+    let text = String::from_utf8_lossy(line);
+    let field = if multipart { "pcrc32=" } else { "crc32=" };
+    let checksum = text
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix(field))
+        .and_then(|v| u32::from_str_radix(v, 16).ok());
+    if let Some(expected) = checksum {
+        let mut crc = flate2::Crc::new();
+        crc.update(data);
+        if crc.sum() != expected {
+            return Err(format!(
+                "yEnc CRC mismatch (expected {:08x}, decoded {:08x})",
+                expected,
+                crc.sum()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Pure-Rust yEnc decoder (handles =ybegin, =ypart, =yend, escape '=' bytes, CRLF/LF).

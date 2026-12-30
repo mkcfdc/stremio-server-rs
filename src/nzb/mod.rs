@@ -11,6 +11,7 @@
 //! memory + L2 disk segment caching, and pure-Rust stored RAR4/RAR5 streaming.
 
 mod cache;
+mod diag;
 mod nntp;
 mod parser;
 mod rar;
@@ -88,6 +89,7 @@ pub struct NzbEntry {
     pub servers: Vec<NntpServerCfg>,
     pub file_metas: Arc<Mutex<HashMap<usize, Arc<NzbFileMeta>>>>,
     pub rar_archive: Arc<Mutex<Option<Arc<RarArchive>>>>,
+    failures: Arc<std::sync::Mutex<HashMap<String, diag::Failure>>>,
     pub touched: Instant,
 }
 
@@ -98,6 +100,7 @@ impl NzbEntry {
             servers,
             file_metas: Arc::new(Mutex::new(HashMap::new())),
             rar_archive: Arc::new(Mutex::new(None)),
+            failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
             touched: Instant::now(),
         }
     }
@@ -469,6 +472,21 @@ pub async fn nzb_create(
 
 /// GET/HEAD /nzb/stream?key=...&fileIdx=... and /nzb/stream/:key/:fileName
 pub async fn nzb_stream(
+    app: State<Shared>,
+    key_opt: Option<AxPath<(String, String)>>,
+    q: RawQuery,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    diag::DIAG
+        .scope(
+            std::sync::Mutex::new(diag::Diag::default()),
+            diag::run(nzb_stream_inner(app, key_opt, q, method, headers)),
+        )
+        .await
+}
+
+async fn nzb_stream_inner(
     State(app): State<Shared>,
     key_opt: Option<AxPath<(String, String)>>,
     RawQuery(q): RawQuery,
@@ -531,6 +549,7 @@ pub async fn nzb_stream(
                         .files
                         .iter()
                         .enumerate()
+                        .filter(|(_, f)| !diag::is_recovery_file(&f.name))
                         .max_by_key(|(_, f)| f.estimated_size)
                         .map(|(i, _)| i)
                 })
@@ -541,8 +560,73 @@ pub async fn nzb_stream(
         return (StatusCode::NOT_FOUND, "file index out of range").into_response();
     };
 
+    let reason = if explicit_idx.is_some() {
+        "explicit fileIdx"
+    } else if req_name
+        .as_deref()
+        .is_some_and(|n| entry.files.iter().any(|f| f.name.eq_ignore_ascii_case(n)))
+    {
+        "requested filename"
+    } else if is_video(&file.name) && !is_sample_like(&file.name, file.estimated_size) {
+        "largest non-sample video"
+    } else if archive_type_of(&file.name) == Some("rar") {
+        "first RAR volume"
+    } else {
+        "largest non-recovery fallback file"
+    };
+    let failure_key = format!("{}:{}", file_idx, raw_mode);
+    diag::set(&key, file_idx, file, reason, &entry, &failure_key);
+    if let Some(failure) = diag::cached_failure(&entry, &failure_key) {
+        return failure.response();
+    }
+
+    let mut archive_kind = archive_type_of(&file.name);
+    let mut detected_mime = None;
+    if !raw_mode && archive_kind.is_none() && !is_video(&file.name) {
+        if diag::is_recovery_file(&file.name) {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "NZB selection contains only recovery or metadata files",
+            )
+                .into_response();
+        }
+        if let Some(seg) = file.segments.first() {
+            match stream::fetch_first(&app, &entry.servers, &seg.message_id).await {
+                Ok(sig) => {
+                    if sig.starts_with(b"Rar!\x1a\x07") {
+                        archive_kind = Some("rar");
+                    } else if sig.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
+                        archive_kind = Some("7zip");
+                    } else if sig.starts_with(b"PK\x03\x04") {
+                        archive_kind = Some("zip");
+                    } else if sig.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+                        detected_mime = Some("video/x-matroska");
+                    } else if sig.len() >= 8 && &sig[4..8] == b"ftyp" {
+                        detected_mime = Some("video/mp4");
+                    } else if sig.starts_with(b"PAR2\x00PKT") {
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "selected obfuscated NZB file is PAR2 recovery data",
+                        )
+                            .into_response();
+                    }
+                }
+                Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
+            }
+        }
+    }
+    if !raw_mode {
+        if let Some(kind @ ("7zip" | "zip" | "tar" | "tgz")) = archive_kind {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("{} archive cannot be streamed on demand", kind),
+            )
+                .into_response();
+        }
+    }
+
     // Stored RAR4/RAR5 on-demand streaming (unless ?raw=1 was requested).
-    if !raw_mode && archive_type_of(&file.name) == Some("rar") {
+    if !raw_mode && archive_kind == Some("rar") {
         let rar_arc = {
             let cached = entry.rar_archive.lock().await.clone();
             if let Some(arc) = cached {
@@ -554,9 +638,14 @@ pub async fn nzb_stream(
                     .filter(|f| archive_type_of(&f.name) == Some("rar"))
                     .cloned()
                     .collect();
+                if rar_vols.is_empty() {
+                    // An obfuscated filename whose content starts with a RAR signature.
+                    rar_vols.push(file.clone());
+                }
                 rar_vols.sort_by_key(|f| rar_volume_sort_key(&f.name));
                 match probe_rar_archive(&app, &entry.servers, rar_vols).await {
                     Ok(arc) => {
+                        diag::selected();
                         *entry.rar_archive.lock().await = Some(arc.clone());
                         arc
                     }
@@ -586,6 +675,7 @@ pub async fn nzb_stream(
         } else {
             match probe_file(&app, &entry.servers, file).await {
                 Ok(m) => {
+                    diag::selected();
                     entry.file_metas.lock().await.insert(file_idx, m.clone());
                     m
                 }
@@ -594,7 +684,7 @@ pub async fn nzb_stream(
         }
     };
 
-    let ct = mime_for_name(&file.name);
+    let ct = detected_mime.unwrap_or_else(|| mime_for_name(&file.name));
     let total = meta.total_size;
     let app_c = app.clone();
     let servers_c = entry.servers.clone();

@@ -206,12 +206,29 @@ pub(super) fn stream_file_range(
                         (app, servers, file, meta, next_cursor, next_rem),
                     ))
                 }
-                Err(e) => Some((
-                    Err(std::io::Error::other(e)),
-                    (app, servers, file, meta, cursor, 0),
-                )),
+                Err(e) => {
+                    crate::util::log_warn(&format!(
+                        "NZB: stream interrupted file={:?} offset={} error={:?}",
+                        super::diag::safe_text(&file.name),
+                        cursor,
+                        super::diag::safe_text(&e)
+                    ));
+                    Some((
+                        Err(std::io::Error::other(e)),
+                        (app, servers, file, meta, cursor, 0),
+                    ))
+                }
             }
         },
     );
     Body::from_stream(s)
+}
+
+pub(super) async fn fetch_first(
+    app: &Shared,
+    servers: &[NntpServerCfg],
+    message_id: &str,
+) -> Result<Vec<u8>, String> {
+    let seg = fetch_segment(app, servers, message_id).await?;
+    Ok(seg.data.iter().take(16).copied().collect())
 }

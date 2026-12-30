@@ -1162,3 +1162,76 @@ async fn nzb_routes_have_separate_configurable_body_limit() {
     let _ = std::fs::remove_dir_all(tmp);
     let _ = std::fs::remove_dir_all(tmp2);
 }
+
+#[tokio::test]
+async fn nzb_missing_articles_are_classified_and_cached() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let c = c.clone();
+            tokio::spawn(async move {
+                let _ = sock.write_all(b"200 Mock\r\n").await;
+                let (read, mut write) = sock.split();
+                let mut read = BufReader::new(read);
+                let mut line = String::new();
+                while read.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if line.starts_with("BODY ") {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        if write.write_all(b"430 No Such Article\r\n").await.is_err() {
+                            break;
+                        }
+                    } else if line.starts_with("QUIT") {
+                        break;
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+    let (base, _app, tmp) = spawn_test_server().await;
+    let http = reqwest::Client::new();
+    for (key, filename, expected, code) in [
+        (
+            "missing",
+            "rTr5PiugqApQ3LBEpSdmfYlDunqMO3kH.mkv",
+            StatusCode::BAD_GATEWAY,
+            "missing-article",
+        ),
+        (
+            "sevenzip",
+            "movie.7z",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported-release",
+        ),
+    ] {
+        let nzb = format!(
+            "<nzb><file subject='Test &quot;{}&quot; yEnc (1/1)'><segments><segment bytes=\"11\" number=\"1\">missing-{}@t</segment></segments></file></nzb>",
+            filename, key
+        );
+        let r = http
+            .post(format!("{base}/nzb/create/{key}"))
+            .json(&serde_json::json!({
+                "nzb":nzb,
+                "servers":[{"host":"127.0.0.1","port":port,"tls":false}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        for method in [Method::GET, Method::HEAD] {
+            let r = http
+                .request(method, format!("{base}/nzb/stream?key={key}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), expected);
+            assert_eq!(r.headers()["x-nzb-error"], code);
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(tmp);
+}

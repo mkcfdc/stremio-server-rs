@@ -18,7 +18,7 @@ The server reports `serverVersion` as `4.23.0-rs` in `GET /settings` so clients 
 - **Roku route** (`/roku.m3u8`): a single muxed MPEG-TS HLS stream with a VOD playlist and the same instant seeking, for Roku clients that do not handle the separate audio and video renditions of `/hlsv2`.
 - **Hardware encoding** with VAAPI (AMD/Intel on Linux) and optional AMF (Windows, untested), with automatic fallback to libx264 if the hardware encoder fails or stalls.
 - **Subtitles**: fetch and convert SRT/VTT, list tracks, OpenSubtitles hash, embedded ASS and font extraction, and embedded-subtitle timing signatures for MKV and MP4.
-- **Archives, FTP and Usenet**: stream files from ZIP, TAR, TGZ, RAR and 7z archives, from FTP servers, and from NZB files over NNTP/NNTPS. The companion add-on [usenetstreamer-rs](https://github.com/mkcfdc/usenetstreamer-rs-public) searches Usenet indexers and streams NZB releases through this server.
+- **Archives, FTP and Usenet**: stream files from ZIP, TAR, TGZ, RAR and 7z archives, from FTP servers, and from NZB files over NNTP/NNTPS. The companion add-on [usenetstreamer-rs](https://github.com/mkcfdc/usenetstreamer-rs) searches Usenet indexers and streams NZB releases through this server.
 - **Casting**: Chromecast discovery over mDNS and DLNA/UPnP discovery over SSDP, with playback control.
 - **Small footprint**: a few MB of resident memory when idle (see [Benchmarks](#benchmarks)).
 - **Docker images**: a small CPU-only image and a GPU (VAAPI) image, usable as a replacement for the official `stremio/server` container.

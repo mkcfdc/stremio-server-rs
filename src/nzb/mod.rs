@@ -12,9 +12,12 @@
 
 mod cache;
 mod diag;
+#[cfg(test)]
+mod monitor_tests;
 mod nntp;
 mod parser;
 mod rar;
+mod stats;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -41,6 +44,7 @@ use parser::{
     parse_servers_from_json, rar_volume_sort_key, resolve_effective_servers,
 };
 use rar::{probe_rar_archive, RarArchive, RarProbeError};
+pub(crate) use stats::NntpSummary;
 use stream::{probe_file, stream_file_range, NzbFileMeta};
 
 const NZB_MAX_ENTRIES: usize = 64;
@@ -478,12 +482,25 @@ pub async fn nzb_stream(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    diag::DIAG
+    let session = if app.0.cfg.metrics && method == Method::GET {
+        let key = match &key_opt {
+            Some(AxPath((k, _))) => Some(k.clone()),
+            None => q.0.as_deref().and_then(|q| query_str(q, &["key"])),
+        };
+        key.as_deref().map(crate::monitor::nzb_session)
+    } else {
+        None
+    };
+    let mut response = diag::DIAG
         .scope(
             std::sync::Mutex::new(diag::Diag::default()),
             diag::run(nzb_stream_inner(app, key_opt, q, method, headers)),
         )
-        .await
+        .await;
+    if let Some(session) = session {
+        response.extensions_mut().insert(session);
+    }
+    response
 }
 
 async fn nzb_stream_inner(

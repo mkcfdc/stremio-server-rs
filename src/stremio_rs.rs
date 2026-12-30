@@ -309,6 +309,8 @@ fn build_router(app: Shared) -> Router {
         .route("/:ih/:seg", any(torrent_routes::torrent_two_seg))
         .route("/:ih/:idx/:third", any(torrent_routes::torrent_three_seg))
         .fallback(any(proxy::fallback));
+    // Axum layers only cover routes already added, so merge NZB routes first.
+    let router = router.merge(nzb_router);
     let router = if app.cfg.metrics {
         router
             .route("/status", get(monitor::status))
@@ -323,7 +325,6 @@ fn build_router(app: Shared) -> Router {
             .route("/metrics", any(monitor::disabled))
     };
     router
-        .merge(nzb_router)
         .layer(DefaultBodyLimit::max(max_body))
         .layer(axum::middleware::from_fn(proxy::cors))
         .with_state(app)

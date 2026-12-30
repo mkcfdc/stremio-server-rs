@@ -263,6 +263,14 @@ Both endpoints are enabled by default on HTTP and HTTPS. Set `STREMIO_RS_METRICS
 | `uptimeSeconds` | `stremio_rs_uptime_seconds` | Seconds since start |
 | `streams.active`, `.direct` | `stremio_rs_streams_active{kind="direct"\|"hls"}` | Active direct streams plus active HLS sessions; `.direct` counts open torrent, proxy, archive, FTP, Usenet and casting streams |
 | `streams.total`, `.bytesSent`, `.sendSpeed` | `stremio_rs_streams_started_total`, `stremio_rs_stream_bytes_sent_total`, `stremio_rs_stream_send_bytes_per_second` | Direct streams started, bytes sent and recent send rate |
+| `streams.nzb`, `nzb.active` | `stremio_rs_nzb_streams_active` | Active Usenet/NZB streams; a subset of streams.direct and streams.active |
+| `nzb.activeSessions` | `stremio_rs_nzb_sessions_active` | Distinct NZB sessions with an active stream |
+| `nzb.storedSessions` | `stremio_rs_nzb_sessions_stored` | NZB sessions retained in memory |
+| `nzb.total`, `.bytesSent`, `.sendSpeed`, `.streamErrors` | `stremio_rs_nzb_streams_started_total`, `stremio_rs_nzb_stream_bytes_sent_total`, `stremio_rs_nzb_stream_send_bytes_per_second`, `stremio_rs_nzb_stream_errors_total` | NZB portion of the corresponding stream counters |
+| `nzb.connectionsInUse`, `.connectionsPooled` | `stremio_rs_nntp_connections_in_use`, `stremio_rs_nntp_connections_pooled` | NNTP connections fetching articles, and idle connections held in the pool |
+| `nzb.connectionsOpened`, `.connectionErrors` | `stremio_rs_nntp_connections_opened_total`, `stremio_rs_nntp_connection_errors_total` | Successful and failed NNTP connection attempts, including TLS and authentication |
+| `nzb.bytesFetched`, `.articlesFetched` | `stremio_rs_nntp_bytes_fetched_total`, `stremio_rs_nntp_articles_fetched_total` | Encoded article body bytes and complete article bodies received from NNTP providers; cached segments are not counted again |
+| `nzb.articleErrors`, `.missingArticles` | `stremio_rs_nntp_article_errors_total`, `stremio_rs_nntp_missing_articles_total` | Failed article requests, including missing articles, transfer errors and decoding errors; .missingArticles counts only NNTP 430 responses |
 | `torrents.enabled`, `.active`, `.total`, `.errors` | `stremio_rs_torrents_enabled`, `stremio_rs_torrents_active`, `stremio_rs_torrents`, `stremio_rs_torrents_failed` | Torrent engine state and live, loaded and currently failed torrents |
 | `torrents.downloadSpeed`, `.uploadSpeed`, `.peers` | `stremio_rs_torrent_download_bytes_per_second`, `stremio_rs_torrent_upload_bytes_per_second`, `stremio_rs_torrent_peers` | Combined torrent rates in bytes per second and connected peers |
 | `conversions.active`, `.hlsv2`, `.roku`, `.running` | `stremio_rs_conversions_active{route="hlsv2"\|"roku"}`, `stremio_rs_conversions_running` | HLS sessions retained until stopped or idle, and sessions whose ffmpeg process is running |

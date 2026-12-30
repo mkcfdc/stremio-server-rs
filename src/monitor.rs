@@ -38,6 +38,40 @@ pub(crate) struct Counters {
     http_5xx: AtomicU64,
     stream_errors: AtomicU64,
     pub(crate) conversion_errors: AtomicU64,
+    nzb: NzbCounters,
+}
+
+#[derive(Default)]
+struct NzbCounters {
+    active: AtomicU64,
+    total: AtomicU64,
+    bytes: AtomicU64,
+    errors: AtomicU64,
+    active_sessions: AtomicU64,
+    // Hashed session identifiers, retained only while a response is active.
+    sessions: Mutex<std::collections::HashMap<[u8; 20], u64>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NzbSession([u8; 20]);
+
+pub(crate) fn nzb_session(key: &str) -> NzbSession {
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    h.update(key.as_bytes());
+    NzbSession(h.finalize().into())
+}
+
+#[derive(Default, Clone, Copy)]
+struct NzbSnapshot {
+    active: u64,
+    sessions: u64,
+    stored: u64,
+    total: u64,
+    bytes: u64,
+    speed: f64,
+    errors: u64,
+    nntp: crate::nzb::NntpSummary,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -54,6 +88,8 @@ struct Sample {
     cpu_percent: f64,
     stream_bytes: u64,
     stream_speed: f64,
+    nzb_bytes: u64,
+    nzb_speed: f64,
 }
 
 pub struct Monitor {
@@ -68,6 +104,7 @@ struct Previous {
     sample: Sample,
     conversions: Conversions,
     cache: (u64, u64),
+    nzb_stored: u64,
 }
 
 pub(crate) fn parse_enabled(v: &str) -> bool {
@@ -181,11 +218,22 @@ impl Monitor {
                     cpu_percent: 0.0,
                     stream_bytes: 0,
                     stream_speed: 0.0,
+                    nzb_bytes: 0,
+                    nzb_speed: 0.0,
                 },
                 conversions: Conversions::default(),
                 cache: (0, 0),
+                nzb_stored: 0,
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rewind_sample_for_test(&self) {
+        let mut p = lock(&self.previous);
+        p.sample.at = Instant::now() - Duration::from_secs(1);
+        p.sample.stream_bytes = 0;
+        p.sample.nzb_bytes = 0;
     }
 
     pub(crate) fn conversion_error(&self) {
@@ -231,6 +279,7 @@ struct Snapshot {
     streams_total: u64,
     stream_bytes: u64,
     stream_speed: f64,
+    nzb: NzbSnapshot,
     torrents_enabled: bool,
     torrents: TorrentSummary,
     conv: Conversions,
@@ -306,13 +355,23 @@ fn collect(app: &App) -> Snapshot {
         .unwrap_or_default();
 
     let stream_bytes = c.stream_bytes.load(R);
-    let (conv, cache_size, cpu, stream_speed) = {
+    let nzb_bytes = c.nzb.bytes.load(R);
+    let fresh_nzb = app
+        .nzb
+        .entries
+        .try_lock()
+        .ok()
+        .map(|entries| entries.len() as u64);
+    let (conv, cache_size, cpu, stream_speed, nzb_speed, nzb_stored) = {
         let mut p = lock(&mon.previous);
         if let Some(v) = fresh_conv {
             p.conversions = v;
         }
         if let Some(v) = fresh_cache {
             p.cache = v;
+        }
+        if let Some(v) = fresh_nzb {
+            p.nzb_stored = v;
         }
         let now = Instant::now();
         let elapsed = now.duration_since(p.sample.at);
@@ -325,6 +384,9 @@ fn collect(app: &App) -> Snapshot {
             p.sample.stream_speed =
                 stream_bytes.saturating_sub(p.sample.stream_bytes) as f64 / elapsed.as_secs_f64();
             p.sample.stream_bytes = stream_bytes;
+            p.sample.nzb_speed =
+                nzb_bytes.saturating_sub(p.sample.nzb_bytes) as f64 / elapsed.as_secs_f64();
+            p.sample.nzb_bytes = nzb_bytes;
             p.sample.at = now;
         }
         (
@@ -332,6 +394,8 @@ fn collect(app: &App) -> Snapshot {
             p.cache,
             p.sample.cpu_percent,
             p.sample.stream_speed,
+            p.sample.nzb_speed,
+            p.nzb_stored,
         )
     };
 
@@ -369,6 +433,16 @@ fn collect(app: &App) -> Snapshot {
         streams_total: c.streams_total.load(R),
         stream_bytes,
         stream_speed: round2(stream_speed),
+        nzb: NzbSnapshot {
+            active: c.nzb.active.load(R),
+            sessions: c.nzb.active_sessions.load(R),
+            stored: nzb_stored,
+            total: c.nzb.total.load(R),
+            bytes: nzb_bytes,
+            speed: round2(nzb_speed),
+            errors: c.nzb.errors.load(R),
+            nntp: app.nzb.pool.monitor_summary(),
+        },
         torrents_enabled: app.torrents.is_some(),
         torrents,
         conv,
@@ -412,9 +486,27 @@ impl Snapshot {
             "streams": {
                 "active": self.direct + self.conversions(),
                 "direct": self.direct,
+                "nzb": self.nzb.active,
                 "total": self.streams_total,
                 "bytesSent": self.stream_bytes,
                 "sendSpeed": self.stream_speed,
+            },
+            "nzb": {
+                "active": self.nzb.active,
+                "activeSessions": self.nzb.sessions,
+                "storedSessions": self.nzb.stored,
+                "total": self.nzb.total,
+                "bytesSent": self.nzb.bytes,
+                "sendSpeed": self.nzb.speed,
+                "streamErrors": self.nzb.errors,
+                "connectionsInUse": self.nzb.nntp.in_use,
+                "connectionsPooled": self.nzb.nntp.pooled,
+                "connectionsOpened": self.nzb.nntp.opened,
+                "connectionErrors": self.nzb.nntp.connection_errors,
+                "bytesFetched": self.nzb.nntp.bytes_fetched,
+                "articlesFetched": self.nzb.nntp.articles_fetched,
+                "articleErrors": self.nzb.nntp.article_errors(),
+                "missingArticles": self.nzb.nntp.missing_articles,
             },
             "torrents": {
                 "enabled": self.torrents_enabled,
@@ -508,6 +600,96 @@ impl Snapshot {
             "gauge",
             "Recent direct stream send rate.",
             self.stream_speed,
+        );
+        p.one(
+            "nzb_streams_active",
+            "gauge",
+            "Active NZB/Usenet streams.",
+            self.nzb.active,
+        );
+        p.one(
+            "nzb_sessions_active",
+            "gauge",
+            "Distinct NZB sessions with an active stream.",
+            self.nzb.sessions,
+        );
+        p.one(
+            "nzb_sessions_stored",
+            "gauge",
+            "NZB sessions retained in memory.",
+            self.nzb.stored,
+        );
+        p.one(
+            "nzb_streams_started_total",
+            "counter",
+            "NZB/Usenet streams started since the server started.",
+            self.nzb.total,
+        );
+        p.one(
+            "nzb_stream_bytes_sent_total",
+            "counter",
+            "Bytes sent to clients by NZB/Usenet streams.",
+            self.nzb.bytes,
+        );
+        p.one(
+            "nzb_stream_send_bytes_per_second",
+            "gauge",
+            "Recent NZB/Usenet stream send rate.",
+            self.nzb.speed,
+        );
+        p.one(
+            "nzb_stream_errors_total",
+            "counter",
+            "NZB/Usenet streams interrupted by a read error.",
+            self.nzb.errors,
+        );
+        p.one(
+            "nntp_connections_in_use",
+            "gauge",
+            "NNTP connections currently fetching articles.",
+            self.nzb.nntp.in_use,
+        );
+        p.one(
+            "nntp_connections_pooled",
+            "gauge",
+            "Idle NNTP connections held in the connection pool.",
+            self.nzb.nntp.pooled,
+        );
+        p.one(
+            "nntp_connections_opened_total",
+            "counter",
+            "NNTP connections successfully opened since the server started.",
+            self.nzb.nntp.opened,
+        );
+        p.one(
+            "nntp_connection_errors_total",
+            "counter",
+            "Failed NNTP connection, TLS or authentication attempts.",
+            self.nzb.nntp.connection_errors,
+        );
+        p.one(
+            "nntp_bytes_fetched_total",
+            "counter",
+            "Encoded article body bytes received from NNTP providers.",
+            self.nzb.nntp.bytes_fetched,
+        );
+        p.one(
+            "nntp_articles_fetched_total",
+            "counter",
+            "Article bodies successfully received from NNTP providers.",
+            self.nzb.nntp.articles_fetched,
+        );
+        p.one(
+            "nntp_article_errors_total",
+            "counter",
+            "Failed NNTP article requests, including missing articles and decoding errors.",
+            self.nzb.nntp.article_errors(),
+        );
+        p.one(
+            "nntp_missing_articles_total",
+            "counter",
+            "NNTP 430 responses indicating a missing article.",
+            self.nzb.nntp.missing_articles,
         );
         let t = &self.torrents;
         p.one(
@@ -787,11 +969,29 @@ fn is_direct_stream(path: &str) -> bool {
     }
 }
 
-struct StreamGuard(Arc<Counters>);
+struct StreamGuard {
+    counters: Arc<Counters>,
+    nzb: bool,
+    session: Option<NzbSession>,
+}
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
-        self.0.active_streams.fetch_sub(1, R);
+        self.counters.active_streams.fetch_sub(1, R);
+        if self.nzb {
+            let n = &self.counters.nzb;
+            n.active.fetch_sub(1, R);
+            if let Some(NzbSession(id)) = self.session {
+                let mut sessions = lock(&n.sessions);
+                if let Some(count) = sessions.get_mut(&id) {
+                    *count -= 1;
+                    if *count == 0 {
+                        sessions.remove(&id);
+                    }
+                }
+                n.active_sessions.store(sessions.len() as u64, R);
+            }
+        }
     }
 }
 
@@ -815,7 +1015,10 @@ impl http_body::Body for TrackedBody {
             Poll::Ready(Some(Ok(frame))) => {
                 if let (Some(data), Some(g)) = (frame.data_ref(), this.guard.as_ref()) {
                     let n = data.len() as u64;
-                    g.0.stream_bytes.fetch_add(n, R);
+                    g.counters.stream_bytes.fetch_add(n, R);
+                    if g.nzb {
+                        g.counters.nzb.bytes.fetch_add(n, R);
+                    }
                     if let Some(rem) = this.remaining.as_mut() {
                         *rem = rem.saturating_sub(n);
                     }
@@ -826,7 +1029,10 @@ impl http_body::Body for TrackedBody {
             }
             Poll::Ready(Some(Err(_))) => {
                 if let Some(g) = this.guard.take() {
-                    g.0.stream_errors.fetch_add(1, R);
+                    g.counters.stream_errors.fetch_add(1, R);
+                    if g.nzb {
+                        g.counters.nzb.errors.fetch_add(1, R);
+                    }
                 }
             }
             Poll::Ready(None) => this.guard = None,
@@ -844,7 +1050,12 @@ impl http_body::Body for TrackedBody {
     }
 }
 
+#[cfg(test)]
 fn track(resp: Response, counters: &Arc<Counters>) -> Response {
+    track_kind(resp, counters, false)
+}
+
+fn track_kind(mut resp: Response, counters: &Arc<Counters>, nzb: bool) -> Response {
     if http_body::Body::is_end_stream(resp.body()) {
         return resp;
     }
@@ -859,10 +1070,26 @@ fn track(resp: Response, counters: &Arc<Counters>) -> Response {
     }
     counters.active_streams.fetch_add(1, R);
     counters.streams_total.fetch_add(1, R);
+    let mut session = None;
+    if nzb {
+        let n = &counters.nzb;
+        n.active.fetch_add(1, R);
+        n.total.fetch_add(1, R);
+        session = resp.extensions_mut().remove::<NzbSession>();
+        if let Some(NzbSession(id)) = session {
+            let mut sessions = lock(&n.sessions);
+            *sessions.entry(id).or_insert(0) += 1;
+            n.active_sessions.store(sessions.len() as u64, R);
+        }
+    }
     resp.map(|inner| {
         Body::new(TrackedBody {
             inner,
-            guard: Some(StreamGuard(counters.clone())),
+            guard: Some(StreamGuard {
+                counters: counters.clone(),
+                nzb,
+                session,
+            }),
             remaining,
         })
     })
@@ -870,6 +1097,8 @@ fn track(resp: Response, counters: &Arc<Counters>) -> Response {
 
 pub async fn track_requests(State(app): State<Shared>, req: Request, next: Next) -> Response {
     let direct = req.method() == Method::GET && is_direct_stream(req.uri().path());
+    let path = req.uri().path();
+    let nzb = path == "/nzb/stream" || path.starts_with("/nzb/stream/");
     let resp = next.run(req).await;
     let c = &app.monitor.counters;
     if resp.status().is_client_error() {
@@ -878,7 +1107,7 @@ pub async fn track_requests(State(app): State<Shared>, req: Request, next: Next)
         c.http_5xx.fetch_add(1, R);
     }
     if direct && resp.status().is_success() {
-        track(resp, c)
+        track_kind(resp, c, nzb)
     } else {
         resp
     }

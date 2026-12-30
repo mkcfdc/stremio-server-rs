@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Configurable NZB read-ahead: `STREMIO_RS_NZB_READAHEAD` (default 16 segments, previously a fixed 4) and `STREMIO_RS_NZB_READAHEAD_MB` (default 24 MiB). Each stream response prefetches upcoming segments in parallel and cancels outstanding prefetch work when the client closes or seeks.
 - NZB breakdown in monitoring: streams.nzb and the nzb section in /status, with matching Prometheus metrics for streams, sessions, NNTP connections, fetched articles and errors.
 - The server's HTTPS address is reported as `https.url` in `/status`, as `stremio_rs_https_info{url}` in `/metrics`, and in the INFO log at startup and whenever a certificate is obtained or renewed.
 - Monitoring endpoints: `GET /status` (compact JSON for Home Assistant) and `GET /metrics` (Prometheus text, `stremio_rs_*`). They expose only aggregate data and can be disabled with `STREMIO_RS_METRICS=0`.

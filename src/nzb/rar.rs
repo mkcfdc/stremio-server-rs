@@ -448,8 +448,15 @@ impl RarArchive {
             0
         };
         let s = stream::unfold(
-            (self, app, servers, start, total),
-            |(arc, app, servers, cursor, remaining)| async move {
+            (
+                self,
+                app,
+                servers,
+                start,
+                total,
+                super::stream::Readahead::new(),
+            ),
+            |(arc, app, servers, cursor, remaining, mut readahead)| async move {
                 if remaining == 0 {
                     return None;
                 }
@@ -463,7 +470,7 @@ impl RarArchive {
                         ));
                         return Some((
                             Err(std::io::Error::other(e)),
-                            (arc, app, servers, cursor, 0),
+                            (arc, app, servers, cursor, 0, readahead),
                         ));
                     }
                 };
@@ -478,7 +485,7 @@ impl RarArchive {
                     &slice.meta,
                     vol_offset,
                     want,
-                    true,
+                    Some(&mut readahead),
                 )
                 .await
                 {
@@ -487,7 +494,7 @@ impl RarArchive {
                         let n = chunk.len() as u64;
                         Some((
                             Ok::<Bytes, std::io::Error>(chunk),
-                            (arc, app, servers, cursor + n, remaining - n),
+                            (arc, app, servers, cursor + n, remaining - n, readahead),
                         ))
                     }
                     Err(e) => {
@@ -500,7 +507,7 @@ impl RarArchive {
                         ));
                         Some((
                             Err(std::io::Error::other(e)),
-                            (arc, app, servers, cursor, 0),
+                            (arc, app, servers, cursor, 0, readahead),
                         ))
                     }
                 }

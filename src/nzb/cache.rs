@@ -6,10 +6,20 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use tokio::sync::{Mutex, Notify};
 
 const DEFAULT_MEM_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 const DEFAULT_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+
+/// Configured L1 memory cache size in bytes (used to bound NZB read-ahead).
+pub(super) fn mem_cache_limit_bytes() -> usize {
+    std::env::var("STREMIO_RS_NZB_MEM_CACHE_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_MEM_CACHE_BYTES)
+}
 
 #[derive(Clone, Debug)]
 pub struct CachedSegment {
@@ -44,7 +54,7 @@ struct DiskState {
 pub struct SegmentCache {
     mem: Mutex<MemState>,
     disk: Mutex<DiskState>,
-    inflight: Mutex<HashMap<String, Arc<Notify>>>,
+    inflight: StdMutex<HashMap<String, Arc<Notify>>>,
     clock: AtomicU64,
 }
 
@@ -84,7 +94,7 @@ impl SegmentCache {
                 total_bytes: 0,
                 max_bytes: max_disk_bytes,
             }),
-            inflight: Mutex::new(HashMap::new()),
+            inflight: StdMutex::new(HashMap::new()),
             clock: AtomicU64::new(1),
         })
     }
@@ -249,7 +259,7 @@ impl SegmentCache {
                 return Ok(hit);
             }
             let waiter_opt = {
-                let mut map = self.inflight.lock().await;
+                let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(notify) = map.get(key) {
                     Some(notify.clone())
                 } else {
@@ -258,17 +268,22 @@ impl SegmentCache {
                 }
             };
             if let Some(notify) = waiter_opt {
-                notify.notified().await;
+                // Subscribe before checking so a completion between the check and the
+                // wait cannot be missed.
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                notified.await;
                 continue;
             }
-            // We are the leader for this key.
+            // We are the leader for this key. The guard releases waiters even if
+            // this future is cancelled (for example an aborted read-ahead task).
+            let guard = InflightGuard { cache: self, key };
             let res = fetch().await;
             if let Ok(ref seg) = res {
                 self.put(key.to_string(), seg.clone(), base_cache_dir).await;
             }
-            if let Some(notify) = self.inflight.lock().await.remove(key) {
-                notify.notify_waiters();
-            }
+            drop(guard);
             return res;
         }
     }
@@ -317,4 +332,24 @@ fn decode_disk_record(raw: &[u8]) -> Option<CachedSegment> {
         file_size: if flags & 1 != 0 { Some(fs) } else { None },
         offset: if flags & 2 != 0 { Some(off) } else { None },
     })
+}
+
+/// Removes an in-flight marker and wakes waiters when the leader finishes or is cancelled.
+struct InflightGuard<'a> {
+    cache: &'a SegmentCache,
+    key: &'a str,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let removed = self
+            .cache
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.key);
+        if let Some(notify) = removed {
+            notify.notify_waiters();
+        }
+    }
 }

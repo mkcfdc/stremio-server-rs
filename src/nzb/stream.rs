@@ -6,10 +6,130 @@ use crate::Shared;
 use axum::body::{Body, Bytes};
 use futures_util::stream;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::RwLock;
+use tokio::task::JoinHandle;
 
-const READAHEAD_SEGMENTS: usize = 4;
+/// Default number of segments fetched ahead of the current read position.
+const DEFAULT_READAHEAD_SEGMENTS: usize = 16;
+/// Default upper bound on the estimated encoded bytes held by one read-ahead window.
+const DEFAULT_READAHEAD_MB: u64 = 24;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReadaheadCfg {
+    segments: usize,
+    max_bytes: u64,
+}
+
+/// `STREMIO_RS_NZB_READAHEAD` (segments, default 16, 0 disables) and
+/// `STREMIO_RS_NZB_READAHEAD_MB` (default 24 MiB, capped at the L1 memory cache size).
+pub(super) fn readahead_cfg() -> ReadaheadCfg {
+    static CFG: OnceLock<ReadaheadCfg> = OnceLock::new();
+    *CFG.get_or_init(|| {
+        let segments = std::env::var("STREMIO_RS_NZB_READAHEAD")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_READAHEAD_SEGMENTS)
+            .min(256);
+        let mb = std::env::var("STREMIO_RS_NZB_READAHEAD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_READAHEAD_MB);
+        let l1 = super::cache::mem_cache_limit_bytes() as u64;
+        let max_bytes = mb.saturating_mul(1024 * 1024).min(l1);
+        ReadaheadCfg {
+            segments,
+            max_bytes,
+        }
+    })
+}
+
+/// Per-response read-ahead. Prefetches upcoming segments in parallel through the
+/// shared NNTP pool (which bounds real concurrency per provider) and into the
+/// bounded L1/L2 segment cache. Dropping the response body (client close or a new
+/// seek request) aborts every outstanding prefetch task.
+pub(super) struct Readahead {
+    tasks: Vec<(usize, JoinHandle<()>)>,
+    cfg: ReadaheadCfg,
+}
+
+impl Readahead {
+    pub(super) fn new() -> Self {
+        Self {
+            tasks: Vec::new(),
+            cfg: readahead_cfg(),
+        }
+    }
+
+    fn schedule(
+        &mut self,
+        app: &Shared,
+        servers: &[NntpServerCfg],
+        file: &NzbFile,
+        current_idx: usize,
+    ) {
+        if self.cfg.segments == 0 || self.cfg.max_bytes == 0 || file.segments.is_empty() {
+            return;
+        }
+        // Forget tasks at or behind the current segment (finished ones are kept
+        // until then so they are not fetched again).
+        self.tasks.retain(|(idx, h)| {
+            if *idx <= current_idx {
+                h.abort();
+                return false;
+            }
+            true
+        });
+        let last = file.segments.len() - 1;
+        let mut bytes = 0u64;
+        let mut idx = current_idx + 1;
+        let mut window_end = current_idx;
+        while idx <= last && idx <= current_idx + self.cfg.segments {
+            let sz = file.segments[idx].bytes;
+            if bytes.saturating_add(sz) > self.cfg.max_bytes && idx > current_idx + 1 {
+                break;
+            }
+            bytes = bytes.saturating_add(sz);
+            window_end = idx;
+            idx += 1;
+        }
+        // Anything beyond the window (after a jump) is no longer useful.
+        self.tasks.retain(|(i, h)| {
+            if *i > window_end {
+                h.abort();
+                false
+            } else {
+                true
+            }
+        });
+        for (i, seg) in file
+            .segments
+            .iter()
+            .enumerate()
+            .take(window_end + 1)
+            .skip(current_idx + 1)
+        {
+            if self.tasks.iter().any(|(t, _)| *t == i) {
+                continue;
+            }
+            let app_c = app.clone();
+            let servers_c = servers.to_vec();
+            let mid = seg.message_id.clone();
+            let h = tokio::spawn(async move {
+                let _ = fetch_segment(&app_c, &servers_c, &mid).await;
+            });
+            self.tasks.push((i, h));
+        }
+    }
+}
+
+impl Drop for Readahead {
+    fn drop(&mut self) {
+        for (_, h) in self.tasks.drain(..) {
+            h.abort();
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct NzbFileMeta {
@@ -66,21 +186,6 @@ pub(super) async fn probe_file(
     }))
 }
 
-fn spawn_readahead(app: &Shared, servers: &[NntpServerCfg], file: &NzbFile, current_idx: usize) {
-    let end_idx = (current_idx + READAHEAD_SEGMENTS).min(file.segments.len().saturating_sub(1));
-    if end_idx <= current_idx {
-        return;
-    }
-    for seg in &file.segments[(current_idx + 1)..=end_idx] {
-        let app_c = app.clone();
-        let servers_c = servers.to_vec();
-        let mid = seg.message_id.clone();
-        tokio::spawn(async move {
-            let _ = fetch_segment(&app_c, &servers_c, &mid).await;
-        });
-    }
-}
-
 /// Read one contiguous chunk starting at `offset` (up to `max_len` bytes) from
 /// the segment covering `offset`, triggering background read-ahead for subsequent segments.
 pub(super) async fn read_chunk_at(
@@ -90,7 +195,7 @@ pub(super) async fn read_chunk_at(
     meta: &NzbFileMeta,
     offset: u64,
     max_len: usize,
-    prefetch: bool,
+    mut readahead: Option<&mut Readahead>,
 ) -> Result<Bytes, String> {
     if offset >= meta.total_size || max_len == 0 {
         return Ok(Bytes::new());
@@ -136,8 +241,8 @@ pub(super) async fn read_chunk_at(
             ));
         }
 
-        if prefetch {
-            spawn_readahead(app, servers, file, idx);
+        if let Some(r) = readahead.as_deref_mut() {
+            r.schedule(app, servers, file, idx);
         }
 
         let local_start = (offset - seg_start) as usize;
@@ -163,7 +268,7 @@ pub(super) async fn read_bytes_at(
     let mut cursor = offset;
     while out.len() < want {
         let rem = want - out.len();
-        let chunk = read_chunk_at(app, servers, file, meta, cursor, rem, false).await?;
+        let chunk = read_chunk_at(app, servers, file, meta, cursor, rem, None).await?;
         if chunk.is_empty() {
             break;
         }
@@ -189,13 +294,31 @@ pub(super) fn stream_file_range(
         0
     };
     let s = stream::unfold(
-        (app, servers, file, meta, start, total_to_send),
-        |(app, servers, file, meta, cursor, remaining)| async move {
+        (
+            app,
+            servers,
+            file,
+            meta,
+            start,
+            total_to_send,
+            Readahead::new(),
+        ),
+        |(app, servers, file, meta, cursor, remaining, mut readahead)| async move {
             if remaining == 0 {
                 return None;
             }
             let want = remaining.min(1024 * 1024) as usize;
-            match read_chunk_at(&app, &servers, &file, &meta, cursor, want, true).await {
+            match read_chunk_at(
+                &app,
+                &servers,
+                &file,
+                &meta,
+                cursor,
+                want,
+                Some(&mut readahead),
+            )
+            .await
+            {
                 Ok(chunk) if chunk.is_empty() => None,
                 Ok(chunk) => {
                     let n = chunk.len() as u64;
@@ -203,7 +326,7 @@ pub(super) fn stream_file_range(
                     let next_rem = remaining.saturating_sub(n);
                     Some((
                         Ok::<Bytes, std::io::Error>(chunk),
-                        (app, servers, file, meta, next_cursor, next_rem),
+                        (app, servers, file, meta, next_cursor, next_rem, readahead),
                     ))
                 }
                 Err(e) => {
@@ -215,7 +338,7 @@ pub(super) fn stream_file_range(
                     ));
                     Some((
                         Err(std::io::Error::other(e)),
-                        (app, servers, file, meta, cursor, 0),
+                        (app, servers, file, meta, cursor, 0, readahead),
                     ))
                 }
             }

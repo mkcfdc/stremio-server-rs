@@ -209,6 +209,8 @@ The lockfile pins some crates so the project also builds with Rust 1.85.
 | `STREMIO_RS_NNTP_SERVERS_FILE` | `<cache>/nntp_servers.json` | Optional mode-0600 JSON file listing one or more NNTP servers |
 | `STREMIO_RS_NZB_MEM_CACHE_MB` | `64` | Bounded L1 in-memory LRU cache for decoded NZB segments (`0` disables) |
 | `STREMIO_RS_NZB_DISK_CACHE_MB` | `512` | Bounded L2 disk LRU cache under `<cache>/nzb_segments` (`0` disables) |
+| `STREMIO_RS_NZB_READAHEAD` | `16` | NZB segments prefetched ahead of the current read position per stream response (`0` disables; max `256`). Prefetch stops when the response ends or the client seeks or closes |
+| `STREMIO_RS_NZB_READAHEAD_MB` | `24` | Estimated encoded size limit of one read-ahead window, capped at the L1 memory cache size |
 | `STREMIO_RS_METRICS` | `1` | Set `0` to disable the `/status` and `/metrics` monitoring endpoints |
 | `STREMIO_RS_TORRENTS` | `1` | Set `0` to disable the `librqbit` torrent engine |
 | `CASTING_DISABLED` | `0` | Set `1` to disable mDNS/SSDP casting discovery |

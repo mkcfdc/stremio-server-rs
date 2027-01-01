@@ -628,11 +628,7 @@ fn check_provider_pipeline(
 fn check_workers(total: usize, max_conns: usize) -> usize {
     let max = max_conns.clamp(1, 32);
     let cap = (max / 2).clamp(1, 10);
-    let desired = if total > 6 {
-        total.div_ceil(2)
-    } else {
-        total.div_ceil(2)
-    };
+    let desired = total.div_ceil(2);
     desired.min(cap).min(total).max(1)
 }
 

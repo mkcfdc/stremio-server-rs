@@ -62,7 +62,7 @@ pub(crate) fn nzb_session(key: &str) -> NzbSession {
     NzbSession(h.finalize().into())
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct NzbSnapshot {
     active: u64,
     sessions: u64,
@@ -72,6 +72,7 @@ struct NzbSnapshot {
     speed: f64,
     errors: u64,
     nntp: crate::nzb::NntpSummary,
+    providers: Vec<crate::nzb::ProviderSummary>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -442,6 +443,7 @@ fn collect(app: &App) -> Snapshot {
             speed: round2(nzb_speed),
             errors: c.nzb.errors.load(R),
             nntp: app.nzb.pool.monitor_summary(),
+            providers: app.nzb.pool.provider_summaries(),
         },
         torrents_enabled: app.torrents.is_some(),
         torrents,
@@ -507,6 +509,18 @@ impl Snapshot {
                 "articlesFetched": self.nzb.nntp.articles_fetched,
                 "articleErrors": self.nzb.nntp.article_errors(),
                 "missingArticles": self.nzb.nntp.missing_articles,
+                "providers": self.nzb.providers.iter().map(|p| json!({
+                    "host": p.host,
+                    "port": p.port,
+                    "connectionsInUse": p.summary.in_use,
+                    "connectionsPooled": p.summary.pooled,
+                    "connectionsOpened": p.summary.opened,
+                    "connectionErrors": p.summary.connection_errors,
+                    "bytesFetched": p.summary.bytes_fetched,
+                    "articlesFetched": p.summary.articles_fetched,
+                    "articleErrors": p.summary.article_errors(),
+                    "missingArticles": p.summary.missing_articles,
+                })).collect::<Vec<_>>(),
             },
             "torrents": {
                 "enabled": self.torrents_enabled,

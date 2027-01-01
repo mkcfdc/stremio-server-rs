@@ -2,7 +2,7 @@
 
 use super::cache::CachedSegment;
 use super::parser::decode_yenc_part;
-use super::stats::{ConnTracker, FetchedBytes, NntpStats, NntpSummary};
+use super::stats::{ConnTracker, FetchedBytes, NntpStats, NntpSummary, ProviderSummary};
 use super::NntpServerCfg;
 use crate::Shared;
 use axum::body::Bytes;
@@ -66,10 +66,12 @@ struct PoolKey {
 struct ServerPool {
     sem: Arc<Semaphore>,
     idle: Mutex<VecDeque<PooledConn>>,
+    stats: Arc<NntpStats>,
 }
 
 pub struct NntpPool {
     pools: Mutex<HashMap<PoolKey, Arc<ServerPool>>>,
+    provider_stats: std::sync::Mutex<HashMap<(String, u16), Arc<NntpStats>>>,
     pub(crate) stats: Arc<NntpStats>,
 }
 
@@ -85,12 +87,40 @@ impl NntpPool {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             pools: Mutex::new(HashMap::new()),
+            provider_stats: std::sync::Mutex::new(HashMap::new()),
             stats: Arc::new(NntpStats::default()),
         })
     }
 
     pub(crate) fn monitor_summary(&self) -> NntpSummary {
         self.stats.summary()
+    }
+
+    pub(crate) fn provider_summaries(&self) -> Vec<ProviderSummary> {
+        let map = self
+            .provider_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<ProviderSummary> = map
+            .iter()
+            .map(|((host, port), s)| ProviderSummary {
+                host: host.clone(),
+                port: *port,
+                summary: s.summary(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.host.cmp(&b.host).then_with(|| a.port.cmp(&b.port)));
+        out
+    }
+
+    fn provider_stats_for(&self, host: &str, port: u16) -> Arc<NntpStats> {
+        let mut map = self
+            .provider_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry((host.to_string(), port))
+            .or_insert_with(|| Arc::new(NntpStats::default()))
+            .clone()
     }
 
     async fn server_pool(&self, srv: &NntpServerCfg) -> Arc<ServerPool> {
@@ -104,9 +134,11 @@ impl NntpPool {
         map.entry(key)
             .or_insert_with(|| {
                 let permits = srv.max_conns.clamp(1, 32);
+                let pstats = self.provider_stats_for(&srv.host, srv.port);
                 Arc::new(ServerPool {
                     sem: Arc::new(Semaphore::new(permits)),
                     idle: Mutex::new(VecDeque::new()),
+                    stats: pstats,
                 })
             })
             .clone()
@@ -148,7 +180,14 @@ impl NntpPool {
         // Try a reused idle connection first; if it fails with a transport error,
         // transparently retry once on a fresh connection.
         if let Some(mut conn) = Self::pop_idle(&sp).await {
-            match send_body(&mut conn.reader, message_id, Some(&self.stats)).await {
+            match send_body(
+                &mut conn.reader,
+                message_id,
+                Some(&self.stats),
+                Some(&sp.stats),
+            )
+            .await
+            {
                 Ok(raw) => {
                     Self::push_idle(&sp, conn, srv.max_conns).await;
                     return Ok(raw);
@@ -167,11 +206,19 @@ impl NntpPool {
             Ok(c) => c,
             Err(e) => {
                 self.stats.connection_errors.fetch_add(1, Relaxed);
+                sp.stats.connection_errors.fetch_add(1, Relaxed);
                 return Err(e);
             }
         };
-        conn.tracker = Some(ConnTracker::new(self.stats.clone()));
-        match send_body(&mut conn.reader, message_id, Some(&self.stats)).await {
+        conn.tracker = Some(ConnTracker::new(self.stats.clone(), Some(sp.stats.clone())));
+        match send_body(
+            &mut conn.reader,
+            message_id,
+            Some(&self.stats),
+            Some(&sp.stats),
+        )
+        .await
+        {
             Ok(raw) => {
                 Self::push_idle(&sp, conn, srv.max_conns).await;
                 Ok(raw)
@@ -181,6 +228,50 @@ impl NntpPool {
                 Err(msg)
             }
             Err(BodyErr::Broken(msg)) => Err(msg),
+        }
+    }
+
+    /// Check whether an article exists on `srv` using NNTP `STAT`.
+    /// Returns `Ok(true)` on 223, `Ok(false)` on 430, or `Err` on transport/auth error.
+    pub async fn stat_article(
+        &self,
+        srv: &NntpServerCfg,
+        message_id: &str,
+    ) -> Result<bool, String> {
+        let sp = self.server_pool(srv).await;
+        let _permit = sp
+            .sem
+            .acquire()
+            .await
+            .map_err(|_| "nntp pool closed".to_string())?;
+
+        if let Some(mut conn) = Self::pop_idle(&sp).await {
+            match send_stat(&mut conn.reader, message_id).await {
+                Ok(present) => {
+                    Self::push_idle(&sp, conn, srv.max_conns).await;
+                    return Ok(present);
+                }
+                Err(_) => {
+                    // Drop broken idle connection and open a fresh one.
+                }
+            }
+        }
+
+        let mut conn = match open_conn(srv).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.stats.connection_errors.fetch_add(1, Relaxed);
+                sp.stats.connection_errors.fetch_add(1, Relaxed);
+                return Err(e);
+            }
+        };
+        conn.tracker = Some(ConnTracker::new(self.stats.clone(), Some(sp.stats.clone())));
+        match send_stat(&mut conn.reader, message_id).await {
+            Ok(present) => {
+                Self::push_idle(&sp, conn, srv.max_conns).await;
+                Ok(present)
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -279,36 +370,67 @@ async fn open_conn(srv: &NntpServerCfg) -> Result<PooledConn, String> {
     })
 }
 
+async fn send_stat(
+    reader: &mut BufReader<Box<dyn AsyncRw>>,
+    message_id: &str,
+) -> Result<bool, String> {
+    let mid = if message_id.starts_with('<') {
+        message_id.to_string()
+    } else {
+        format!("<{}>", message_id)
+    };
+    let cmd = format!("STAT {}\r\n", mid);
+    write_all_timeout(reader, cmd.as_bytes()).await?;
+    let mut line = String::new();
+    let n = read_line_timeout(reader, &mut line).await?;
+    if n == 0 {
+        return Err("nntp connection closed".into());
+    }
+    if line.starts_with("223") {
+        Ok(true)
+    } else if line.starts_with("430") {
+        Ok(false)
+    } else {
+        Err(format!("nntp unexpected stat reply ({})", line.trim()))
+    }
+}
+
 async fn send_body(
     reader: &mut BufReader<Box<dyn AsyncRw>>,
     message_id: &str,
     stats: Option<&NntpStats>,
+    provider: Option<&NntpStats>,
 ) -> Result<Vec<u8>, BodyErr> {
-    let Some(stats) = stats else {
-        return send_body_inner(
-            reader,
-            message_id,
-            &mut FetchedBytes {
-                stats: None,
-                bytes: 0,
-            },
-        )
-        .await;
-    };
     let mut fetched = FetchedBytes {
-        stats: Some(stats),
+        stats,
+        provider,
         bytes: 0,
     };
     let result = send_body_inner(reader, message_id, &mut fetched).await;
     match &result {
         Ok(_) => {
-            stats.articles_fetched.fetch_add(1, Relaxed);
+            if let Some(s) = stats {
+                s.articles_fetched.fetch_add(1, Relaxed);
+            }
+            if let Some(p) = provider {
+                p.articles_fetched.fetch_add(1, Relaxed);
+            }
         }
         Err(BodyErr::NotFound(_)) => {
-            stats.missing_articles.fetch_add(1, Relaxed);
+            if let Some(s) = stats {
+                s.missing_articles.fetch_add(1, Relaxed);
+            }
+            if let Some(p) = provider {
+                p.missing_articles.fetch_add(1, Relaxed);
+            }
         }
         Err(BodyErr::Broken(_)) => {
-            stats.other_article_errors.fetch_add(1, Relaxed);
+            if let Some(s) = stats {
+                s.other_article_errors.fetch_add(1, Relaxed);
+            }
+            if let Some(p) = provider {
+                p.other_article_errors.fetch_add(1, Relaxed);
+            }
         }
     }
     result
@@ -380,7 +502,7 @@ pub(super) async fn nntp_fetch_body(
     message_id: &str,
 ) -> Result<Vec<u8>, String> {
     let mut conn = open_conn(srv).await?;
-    let res = send_body(&mut conn.reader, message_id, None).await;
+    let res = send_body(&mut conn.reader, message_id, None, None).await;
     let _ = conn.reader.get_mut().write_all(b"QUIT\r\n").await;
     res.map_err(|e| match e {
         BodyErr::NotFound(s) | BodyErr::Broken(s) => s,

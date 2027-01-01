@@ -86,6 +86,7 @@ fn build_router(app: Shared) -> Router {
             get(|s, k, q, m, h| nzb::nzb_stream(s, Some(k), q, m, h))
                 .head(|s, k, q, m, h| nzb::nzb_stream(s, Some(k), q, m, h)),
         )
+        .route("/nzb/check", axum::routing::post(nzb::nzb_check))
         .route_layer(DefaultBodyLimit::max(app.cfg.nzb_max_bytes));
     let router = Router::new()
         .route("/", get(routes::root_redirect))
@@ -432,6 +433,7 @@ async fn main() {
             cfg.cache.clone(),
         )),
     });
+    app.nzb.cache.init_disk_cache(&app.cfg.cache).await;
     tokio::spawn(hls::reaper(app.clone()));
     tokio::spawn(hls::cache_worker(app.clone()));
     let router = build_router(app.clone());

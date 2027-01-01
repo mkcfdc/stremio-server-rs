@@ -1,4 +1,4 @@
-//! Aggregate Usenet provider statistics. Contains counters only.
+//! Aggregate and per-provider Usenet statistics. Contains counters only.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
@@ -29,6 +29,13 @@ pub(crate) struct NntpSummary {
     pub other_article_errors: u64,
 }
 
+#[derive(Clone)]
+pub(crate) struct ProviderSummary {
+    pub host: String,
+    pub port: u16,
+    pub summary: NntpSummary,
+}
+
 impl NntpSummary {
     pub fn article_errors(&self) -> u64 {
         self.missing_articles + self.other_article_errors
@@ -52,14 +59,23 @@ impl NntpStats {
 
 pub(super) struct ConnTracker {
     pub stats: Arc<NntpStats>,
+    pub provider: Option<Arc<NntpStats>>,
     idle: bool,
 }
 
 impl ConnTracker {
-    pub fn new(stats: Arc<NntpStats>) -> Self {
+    pub fn new(stats: Arc<NntpStats>, provider: Option<Arc<NntpStats>>) -> Self {
         stats.in_use.fetch_add(1, Relaxed);
         stats.opened.fetch_add(1, Relaxed);
-        Self { stats, idle: false }
+        if let Some(ref p) = provider {
+            p.in_use.fetch_add(1, Relaxed);
+            p.opened.fetch_add(1, Relaxed);
+        }
+        Self {
+            stats,
+            provider,
+            idle: false,
+        }
     }
 
     pub fn set_idle(&mut self, idle: bool) {
@@ -69,9 +85,17 @@ impl ConnTracker {
         if idle {
             self.stats.in_use.fetch_sub(1, Relaxed);
             self.stats.pooled.fetch_add(1, Relaxed);
+            if let Some(ref p) = self.provider {
+                p.in_use.fetch_sub(1, Relaxed);
+                p.pooled.fetch_add(1, Relaxed);
+            }
         } else {
             self.stats.pooled.fetch_sub(1, Relaxed);
             self.stats.in_use.fetch_add(1, Relaxed);
+            if let Some(ref p) = self.provider {
+                p.pooled.fetch_sub(1, Relaxed);
+                p.in_use.fetch_add(1, Relaxed);
+            }
         }
         self.idle = idle;
     }
@@ -81,8 +105,14 @@ impl Drop for ConnTracker {
     fn drop(&mut self) {
         if self.idle {
             self.stats.pooled.fetch_sub(1, Relaxed);
+            if let Some(ref p) = self.provider {
+                p.pooled.fetch_sub(1, Relaxed);
+            }
         } else {
             self.stats.in_use.fetch_sub(1, Relaxed);
+            if let Some(ref p) = self.provider {
+                p.in_use.fetch_sub(1, Relaxed);
+            }
         }
     }
 }
@@ -90,14 +120,18 @@ impl Drop for ConnTracker {
 /// Accumulates article bytes, including partial bodies when a read fails or is cancelled.
 pub(super) struct FetchedBytes<'a> {
     pub stats: Option<&'a NntpStats>,
+    pub provider: Option<&'a NntpStats>,
     pub bytes: u64,
 }
 
 impl Drop for FetchedBytes<'_> {
     fn drop(&mut self) {
-        if let Some(s) = self.stats {
-            if self.bytes > 0 {
+        if self.bytes > 0 {
+            if let Some(s) = self.stats {
                 s.bytes_fetched.fetch_add(self.bytes, Relaxed);
+            }
+            if let Some(p) = self.provider {
+                p.bytes_fetched.fetch_add(self.bytes, Relaxed);
             }
         }
     }

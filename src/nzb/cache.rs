@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::time::SystemTime;
 use tokio::sync::{Mutex, Notify};
 
 const DEFAULT_MEM_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
@@ -46,6 +47,8 @@ struct MemState {
 
 struct DiskState {
     dir: Option<PathBuf>,
+    initialized: bool,
+    /// Keyed by disk filename (e.g. "<hash>.seg") so startup indexing matches lookups.
     map: HashMap<String, DiskEntry>,
     total_bytes: u64,
     max_bytes: u64,
@@ -90,6 +93,7 @@ impl SegmentCache {
             }),
             disk: Mutex::new(DiskState {
                 dir: disk_dir,
+                initialized: false,
                 map: HashMap::new(),
                 total_bytes: 0,
                 max_bytes: max_disk_bytes,
@@ -107,21 +111,112 @@ impl SegmentCache {
         format!("{}.seg", crate::hash_id(key))
     }
 
-    async fn ensure_disk_dir(&self, base_cache_dir: &Path) -> Option<PathBuf> {
-        let mut d = self.disk.lock().await;
-        if d.max_bytes == 0 {
-            return None;
+    /// Initialize and index the L2 disk cache directory on startup:
+    /// removes stale `.tmp` files, accounts for existing `.seg` files ordered by
+    /// modification time, and evicts oldest entries if total size exceeds `max_bytes`.
+    pub async fn init_disk_cache(&self, base_cache_dir: &Path) {
+        let _ = self.ensure_disk_dir(Some(base_cache_dir)).await;
+    }
+
+    async fn ensure_disk_dir(&self, base_cache_dir: Option<&Path>) -> Option<PathBuf> {
+        let dir = {
+            let mut d = self.disk.lock().await;
+            if d.max_bytes == 0 {
+                return None;
+            }
+            if d.initialized {
+                return d.dir.clone();
+            }
+            let dir = if let Some(ref existing) = d.dir {
+                existing.clone()
+            } else {
+                let base = base_cache_dir?;
+                let created = base.join("nzb_segments");
+                if tokio::fs::create_dir_all(&created).await.is_err() {
+                    return None;
+                }
+                d.dir = Some(created.clone());
+                created
+            };
+            dir
+        };
+
+        // Scan directory outside the lock to avoid blocking concurrent operations during I/O.
+        let mut stale_tmps: Vec<PathBuf> = Vec::new();
+        let mut existing_segs: Vec<(String, u64, SystemTime)> = Vec::new();
+        if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let path = entry.path();
+                let Some(name_os) = path.file_name() else {
+                    continue;
+                };
+                let name = name_os.to_string_lossy().into_owned();
+                if name.ends_with(".tmp") {
+                    stale_tmps.push(path);
+                    continue;
+                }
+                if !name.ends_with(".seg") {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata().await {
+                    if meta.is_file() {
+                        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                        existing_segs.push((name, meta.len(), mtime));
+                    }
+                }
+            }
         }
-        if let Some(ref existing) = d.dir {
-            return Some(existing.clone());
+
+        for tmp in stale_tmps {
+            let _ = tokio::fs::remove_file(tmp).await;
         }
-        let dir = base_cache_dir.join("nzb_segments");
-        if tokio::fs::create_dir_all(&dir).await.is_ok() {
-            d.dir = Some(dir.clone());
-            Some(dir)
-        } else {
-            None
+
+        // Oldest mtime first so oldest files receive the smallest `last_touch` ticks.
+        existing_segs.sort_by_key(|(_, _, mtime)| *mtime);
+
+        let evict_paths: Vec<PathBuf> = {
+            let mut d = self.disk.lock().await;
+            if d.initialized {
+                return d.dir.clone();
+            }
+            for (fname, size, _) in existing_segs {
+                if !d.map.contains_key(&fname) {
+                    let t = self.tick();
+                    d.total_bytes = d.total_bytes.saturating_add(size);
+                    d.map.insert(
+                        fname,
+                        DiskEntry {
+                            size,
+                            last_touch: t,
+                        },
+                    );
+                }
+            }
+            let mut to_remove = Vec::new();
+            while d.total_bytes > d.max_bytes && !d.map.is_empty() {
+                if let Some(oldest_k) = d
+                    .map
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_touch)
+                    .map(|(k, _)| k.clone())
+                {
+                    if let Some(removed) = d.map.remove(&oldest_k) {
+                        d.total_bytes = d.total_bytes.saturating_sub(removed.size);
+                        to_remove.push(dir.join(oldest_k));
+                    }
+                } else {
+                    break;
+                }
+            }
+            d.initialized = true;
+            to_remove
+        };
+
+        for p in evict_paths {
+            let _ = tokio::fs::remove_file(p).await;
         }
+
+        Some(dir)
     }
 
     pub async fn get(&self, key: &str, base_cache_dir: Option<&Path>) -> Option<CachedSegment> {
@@ -134,17 +229,25 @@ impl SegmentCache {
             }
         }
         // Check L2 disk cache
-        let dir = match base_cache_dir {
-            Some(base) => self.ensure_disk_dir(base).await,
-            None => self.disk.lock().await.dir.clone(),
-        }?;
-        let path = dir.join(Self::disk_filename(key));
+        let dir = self.ensure_disk_dir(base_cache_dir).await?;
+        let fname = Self::disk_filename(key);
+        let path = dir.join(&fname);
         let raw = tokio::fs::read(&path).await.ok()?;
         let seg = decode_disk_record(&raw)?;
         {
             let mut d = self.disk.lock().await;
-            if let Some(e) = d.map.get_mut(key) {
+            if let Some(e) = d.map.get_mut(&fname) {
                 e.last_touch = now;
+            } else {
+                let sz = raw.len() as u64;
+                d.total_bytes = d.total_bytes.saturating_add(sz);
+                d.map.insert(
+                    fname,
+                    DiskEntry {
+                        size: sz,
+                        last_touch: now,
+                    },
+                );
             }
         }
         self.put_mem(key.to_string(), seg.clone()).await;
@@ -188,22 +291,21 @@ impl SegmentCache {
     pub async fn put(&self, key: String, seg: CachedSegment, base_cache_dir: Option<&Path>) {
         self.put_mem(key.clone(), seg.clone()).await;
 
-        let dir = match base_cache_dir {
-            Some(base) => self.ensure_disk_dir(base).await,
-            None => self.disk.lock().await.dir.clone(),
+        let Some(dir) = self.ensure_disk_dir(base_cache_dir).await else {
+            return;
         };
-        let Some(dir) = dir else { return };
         let encoded = encode_disk_record(&seg);
         let sz = encoded.len() as u64;
         let now = self.tick();
-        let path = dir.join(Self::disk_filename(&key));
+        let fname = Self::disk_filename(&key);
+        let path = dir.join(&fname);
 
         let evict_paths: Vec<PathBuf> = {
             let mut d = self.disk.lock().await;
             if d.max_bytes == 0 || sz > d.max_bytes {
                 return;
             }
-            if let Some(old) = d.map.remove(&key) {
+            if let Some(old) = d.map.remove(&fname) {
                 d.total_bytes = d.total_bytes.saturating_sub(old.size);
             }
             let mut to_remove = Vec::new();
@@ -216,7 +318,7 @@ impl SegmentCache {
                 {
                     if let Some(removed) = d.map.remove(&oldest_k) {
                         d.total_bytes = d.total_bytes.saturating_sub(removed.size);
-                        to_remove.push(dir.join(Self::disk_filename(&oldest_k)));
+                        to_remove.push(dir.join(oldest_k));
                     }
                 } else {
                     break;
@@ -224,7 +326,7 @@ impl SegmentCache {
             }
             d.total_bytes = d.total_bytes.saturating_add(sz);
             d.map.insert(
-                key,
+                fname.clone(),
                 DiskEntry {
                     size: sz,
                     last_touch: now,
@@ -236,9 +338,15 @@ impl SegmentCache {
         for p in evict_paths {
             let _ = tokio::fs::remove_file(p).await;
         }
-        let tmp = path.with_extension("seg.tmp");
-        if tokio::fs::write(&tmp, &encoded).await.is_ok() {
-            let _ = tokio::fs::rename(&tmp, &path).await;
+        let tmp = dir.join(format!("{}.{}.seg.tmp", fname, now));
+        let wrote = tokio::fs::write(&tmp, &encoded).await.is_ok()
+            && tokio::fs::rename(&tmp, &path).await.is_ok();
+        if !wrote {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            let mut d = self.disk.lock().await;
+            if let Some(removed) = d.map.remove(&fname) {
+                d.total_bytes = d.total_bytes.saturating_sub(removed.size);
+            }
         }
     }
 

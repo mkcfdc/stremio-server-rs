@@ -89,6 +89,17 @@ async fn spawn_mock_nntp(
                         let _ = r.get_mut().write_all(b"381 PASS required\r\n").await;
                     } else if line.starts_with("AUTHINFO PASS ") {
                         let _ = r.get_mut().write_all(b"281 OK\r\n").await;
+                    } else if let Some(rest) = line.strip_prefix("STAT ") {
+                        let mid = rest.trim().trim_matches(['<', '>']).to_string();
+                        fetched.lock().await.push(format!("STAT:{}", mid));
+                        if arts.contains_key(&mid) {
+                            let _ = r
+                                .get_mut()
+                                .write_all(format!("223 0 <{}> article exists\r\n", mid).as_bytes())
+                                .await;
+                        } else {
+                            let _ = r.get_mut().write_all(b"430 No such article\r\n").await;
+                        }
                     } else if let Some(rest) = line.strip_prefix("BODY ") {
                         let mid = rest.trim().trim_matches(['<', '>']).to_string();
                         fetched.lock().await.push(mid.clone());
@@ -510,4 +521,200 @@ fn plain_release_still_picks_largest_video_or_first_rar() {
         test_file("movie.part01.rar", 15_000_000),
     ];
     assert_eq!(pick_playback_file(&rar), PlaybackPick::Index(1));
+}
+
+#[tokio::test]
+async fn segment_cache_rebuilds_disk_index_cleans_tmp_and_enforces_cap() {
+    let base =
+        std::env::temp_dir().join(format!("stremio_segcache_rebuild_{}", std::process::id()));
+    let seg_dir = base.join("nzb_segments");
+    let _ = tokio::fs::remove_dir_all(&base).await;
+    tokio::fs::create_dir_all(&seg_dir).await.unwrap();
+
+    // Populate 3 segments (~117 bytes each on disk) with a generous cap first.
+    let writer = SegmentCache::with_limits(0, 10_000, None);
+    let payload = Bytes::from(vec![b'A'; 100]);
+    for k in ["k1@test", "k2@test", "k3@test"] {
+        writer
+            .put(
+                k.to_string(),
+                CachedSegment {
+                    data: payload.clone(),
+                    file_size: Some(100),
+                    offset: Some(0),
+                },
+                Some(&base),
+            )
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Leave stale .seg.tmp files behind as if a crash happened mid-write.
+    tokio::fs::write(seg_dir.join("stale1.seg.tmp"), b"partial")
+        .await
+        .unwrap();
+    tokio::fs::write(seg_dir.join("stale2.tmp"), b"partial")
+        .await
+        .unwrap();
+
+    // Restart with a tighter cap that fits 2 segments (2 * 117 = 234 bytes) but not 3 (351 bytes).
+    let restarted = SegmentCache::with_limits(0, 260, None);
+    restarted.init_disk_cache(&base).await;
+
+    assert!(restarted.disk_bytes().await <= 260);
+    assert!(!seg_dir.join("stale1.seg.tmp").exists());
+    assert!(!seg_dir.join("stale2.tmp").exists());
+    // Oldest segment (k1) must have been evicted; newer ones (k2, k3) remain readable.
+    assert!(restarted.get("k1@test", Some(&base)).await.is_none());
+    assert!(restarted.get("k2@test", Some(&base)).await.is_some());
+    assert!(restarted.get("k3@test", Some(&base)).await.is_some());
+
+    // Touch k2 so k3 becomes LRU, then insert k4 -> k3 should be evicted, k2 kept.
+    assert!(restarted.get("k2@test", Some(&base)).await.is_some());
+    restarted
+        .put(
+            "k4@test".to_string(),
+            CachedSegment {
+                data: payload.clone(),
+                file_size: Some(100),
+                offset: Some(0),
+            },
+            Some(&base),
+        )
+        .await;
+    assert!(restarted.disk_bytes().await <= 260);
+    assert!(restarted.get("k3@test", Some(&base)).await.is_none());
+    assert!(restarted.get("k2@test", Some(&base)).await.is_some());
+    assert!(restarted.get("k4@test", Some(&base)).await.is_some());
+
+    let _ = tokio::fs::remove_dir_all(&base).await;
+}
+
+#[tokio::test]
+async fn nzb_check_endpoint_uses_backup_provider_and_detects_dead_or_sample() {
+    // Provider 1 is missing seg2; Provider 2 has seg2.
+    let mut p1_arts = HashMap::new();
+    p1_arts.insert("s1@chk".to_string(), encode_yenc_part("m.mkv", b"part1"));
+    p1_arts.insert("s3@chk".to_string(), encode_yenc_part("m.mkv", b"part3"));
+    let (p1_port, _, _) = spawn_mock_nntp(p1_arts).await;
+
+    let mut p2_arts = HashMap::new();
+    p2_arts.insert("s2@chk".to_string(), encode_yenc_part("m.mkv", b"part2"));
+    let (p2_port, _, _) = spawn_mock_nntp(p2_arts).await;
+
+    let (base, app, tmp) = crate::tests::spawn_test_server_with(|_| {}).await;
+    let cfg_path = tmp.join("nntp_servers.json");
+    tokio::fs::write(
+        &cfg_path,
+        serde_json::to_string(&json!([
+            { "host": "127.0.0.1", "port": p1_port, "user": "u1", "pass": "p1", "tls": false, "connections": 2 },
+            { "host": "127.0.0.1", "port": p2_port, "user": "u2", "pass": "p2", "tls": false, "connections": 2 }
+        ]))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let http = reqwest::Client::new();
+
+    // 1. Release available via provider 1 + provider 2 failover
+    let ok_nzb = r#"<?xml version="1.0"?><nzb><file subject='Test "movie.mkv" yEnc (1/3)'><segments>
+        <segment bytes="10" number="1">s1@chk</segment>
+        <segment bytes="10" number="2">s2@chk</segment>
+        <segment bytes="10" number="3">s3@chk</segment>
+    </segments></file></nzb>"#;
+    let r1: Value = http
+        .post(format!("{}/nzb/check", base))
+        .json(&json!({ "nzb": ok_nzb }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["available"], json!(true));
+    assert_eq!(r1["present"], json!(3));
+    assert_eq!(r1["missing"], json!(0));
+    assert_eq!(r1["providers"], json!(2));
+
+    // 2. Dead release missing from both providers
+    let dead_nzb = r#"<?xml version="1.0"?><nzb><file subject='Test "dead.mkv" yEnc (1/2)'><segments>
+        <segment bytes="10" number="1">s1@chk</segment>
+        <segment bytes="10" number="2">gone@chk</segment>
+    </segments></file></nzb>"#;
+    let r2: Value = http
+        .post(format!("{}/nzb/check", base))
+        .json(&json!({ "nzb": dead_nzb }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["available"], json!(false));
+    assert_eq!(r2["reason"], json!("missing-article"));
+    assert_eq!(r2["missing"], json!(1));
+
+    // 3. Sample-only release
+    let sample_nzb = r#"<?xml version="1.0"?><nzb><file subject='Test "movie-sample.mkv" yEnc (1/1)'><segments>
+        <segment bytes="10" number="1">s1@chk</segment>
+    </segments></file></nzb>"#;
+    let r3: Value = http
+        .post(format!("{}/nzb/check", base))
+        .json(&json!({ "nzb": sample_nzb }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r3["available"], json!(false));
+    assert_eq!(r3["reason"], json!("sample-only"));
+
+    // 4. Verify per-provider stats appear in /status after fetching s2@chk (430 on p1, 222 on p2)
+    let _ = app
+        .nzb
+        .pool
+        .fetch_body(
+            &NntpServerCfg {
+                host: "127.0.0.1".into(),
+                port: p1_port,
+                user: "u1".into(),
+                pass: "p1".into(),
+                tls: false,
+                max_conns: 2,
+            },
+            "s2@chk",
+        )
+        .await;
+    let _ = app
+        .nzb
+        .pool
+        .fetch_body(
+            &NntpServerCfg {
+                host: "127.0.0.1".into(),
+                port: p2_port,
+                user: "u2".into(),
+                pass: "p2".into(),
+                tls: false,
+                max_conns: 2,
+            },
+            "s2@chk",
+        )
+        .await;
+    let status: Value = http
+        .get(format!("{}/status", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let provs = status["nzb"]["providers"].as_array().unwrap();
+    assert_eq!(provs.len(), 2);
+    let p1_stat = provs.iter().find(|p| p["port"] == json!(p1_port)).unwrap();
+    let p2_stat = provs.iter().find(|p| p["port"] == json!(p2_port)).unwrap();
+    assert_eq!(p1_stat["missingArticles"], json!(1));
+    assert_eq!(p2_stat["articlesFetched"], json!(1));
+
+    let _ = tokio::fs::remove_dir_all(&tmp).await;
 }

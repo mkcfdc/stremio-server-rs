@@ -143,7 +143,7 @@ async fn body(r: reqwest::Response) -> Vec<u8> {
 }
 
 async fn assert_plays_movie(env: &Env, loc: &str) {
-    let movie = read("src/movie.mkv");
+    let movie = read("src/movie.mkv.bin");
     let r = env.get(loc, None).await;
     let st = r.status();
     let b = body(r).await;
@@ -180,7 +180,7 @@ async fn rollover_old_style_volumes_are_ordered() {
     assert!(items.iter().any(|i| i.0.ends_with(".s05")));
     let env = setup(&items).await;
     let loc = env.create("old", &items).await;
-    let movie = read("src/small-movie.mkv");
+    let movie = read("src/small-movie.mkv.bin");
     let r = env.get(&loc, None).await;
     assert_eq!(r.status(), StatusCode::OK);
     let b = body(r).await;
@@ -246,7 +246,7 @@ async fn missing_middle_volume_returns_422() {
 
 #[tokio::test]
 async fn stored_7z_and_zip_stream_and_compressed_falls_back() {
-    let movie = read("src/movie.mkv");
+    let movie = read("src/movie.mkv.bin");
     for (dir, key) in [
         ("z7s", "z7s"),
         ("z7plain", "z7p"),

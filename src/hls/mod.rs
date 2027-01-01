@@ -24,6 +24,117 @@ use std::{
 use tokio::{process::Command, sync::Mutex};
 
 pub const SEG_DUR: u64 = 2;
+
+/// Segment start times (source PTS seconds) that the HLS muxer produces when
+/// stream-copying `src` from the beginning with `-hls_time SEG_DUR`.
+/// The muxer starts a new segment at the first video keyframe whose PTS is at
+/// least (k * SEG_DUR) after the first video PTS.
+pub(crate) fn simulate_copy_segments(first_pts: f64, keyframes: &[f64]) -> Vec<f64> {
+    if keyframes.is_empty() {
+        return Vec::new();
+    }
+    let mut starts = vec![keyframes[0]];
+    let mut number = 0usize;
+    for &k in keyframes.iter().skip(1) {
+        let rel = k - first_pts;
+        if rel > 0.0 && rel >= SEG_DUR as f64 * (number as f64 + 1.0) - 1e-6 {
+            starts.push(k);
+            number += 1;
+        }
+    }
+    starts
+}
+
+/// Read video keyframe PTS values (decode order does not matter) from `src`.
+async fn probe_copy_segments(app: &Shared, src: &str) -> Vec<f64> {
+    let fut = Command::new(&app.cfg.ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,flags",
+            "-of",
+            "csv=p=0",
+            src,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(60), fut).await else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut first: Option<f64> = None;
+    let mut kfs: Vec<f64> = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split(',');
+        let Some(pts) = it.next().and_then(|v| v.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let flags = it.next().unwrap_or("");
+        if first.is_none() {
+            first = Some(pts);
+        }
+        if flags.contains('K') {
+            kfs.push(pts);
+        }
+    }
+    // Packets are listed in decode order; keyframes are in presentation order
+    // only after sorting.
+    kfs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let Some(first) = first else {
+        return Vec::new();
+    };
+    // The first packet in decode order is the first in presentation order for
+    // the start of the stream only if it has the smallest PTS; use the minimum.
+    let min_pts = text
+        .lines()
+        .filter_map(|l| {
+            l.split(',')
+                .next()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+        })
+        .fold(first, f64::min);
+    simulate_copy_segments(min_pts, &kfs)
+}
+
+/// Fill `probe.copy_seg_starts` for stream-copy VOD jobs (once per job).
+pub(super) async fn ensure_copy_segments(app: &Shared, id: &str) {
+    let info = {
+        let jobs = app.jobs.lock().await;
+        jobs.get(id).map(|j| {
+            (
+                j.copy_segments_done,
+                j.token.clone(),
+                j.query.clone(),
+                j.probe.clone(),
+            )
+        })
+    };
+    let Some((done, token, query, probe)) = info else {
+        return;
+    };
+    if done || !probe.ok || probe.duration <= 0.0 || !video_copy_ok(&probe, &app.cfg, &query) {
+        return;
+    }
+    let starts = probe_copy_segments(app, &local_src(app, &token)).await;
+    let mut jobs = app.jobs.lock().await;
+    if let Some(j) = jobs.get_mut(id) {
+        j.copy_segments_done = true;
+        if !starts.is_empty() {
+            j.probe.copy_seg_starts = starts;
+        }
+    }
+}
+
+/// Seconds added to `-ss`/`-output_ts_offset` on stream-copy seek restarts.
+pub const COPY_SEEK_EPS: f64 = 0.25;
 pub const SEEK_AHEAD_SEGS: usize = 6;
 pub const SEEK_DEBOUNCE_MS: u64 = 250;
 const MAX_TOKENS: usize = 512;
@@ -53,6 +164,7 @@ pub struct Job {
     pub last_req_seg: usize,
     pub cache_tracking: std::sync::Mutex<CacheTracking>,
     pub route: &'static str,
+    pub copy_segments_done: bool,
 }
 
 #[derive(Default)]
@@ -197,6 +309,11 @@ pub struct Probe {
     pub acodec: String,
     pub channels: u32,
     pub abitrate: u64,
+    /// Every audio track in order: (codec, channels). Index = audioTrack=N.
+    pub audio_tracks: Vec<(String, u32)>,
+    /// Stream-copy VOD: source PTS (seconds) at which each HLS segment starts,
+    /// following the HLS muxer's split rule. Empty when unknown or not copy.
+    pub copy_seg_starts: Vec<f64>,
     pub format_bitrate: u64,
     pub duration: f64,
     pub ok: bool,
@@ -280,7 +397,7 @@ pub(crate) fn summarize(v: &serde_json::Value) -> Probe {
                 && p.vcodec.is_empty()
                 && !matches!(codec.as_str(), "mjpeg" | "png" | "bmp" | "gif")
             {
-                p.vcodec = codec;
+                p.vcodec = codec.clone();
                 p.vprofile = s
                     .get("profile")
                     .and_then(|x| x.as_str())
@@ -318,8 +435,14 @@ pub(crate) fn summarize(v: &serde_json::Value) -> Probe {
                 p.dv_bl_compat_id = dv_bl_compat_id;
                 p.dv_el_present = dv_el_present;
                 p.vbitrate = s.get("bit_rate").and_then(parse_u64_json).unwrap_or(0);
-            } else if kind == "audio" && p.acodec.is_empty() {
-                p.acodec = codec;
+            } else if kind == "audio" {
+                p.audio_tracks.push((
+                    codec.clone(),
+                    s.get("channels").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                ));
+            }
+            if kind == "audio" && p.acodec.is_empty() {
+                p.acodec = codec.clone();
                 p.channels = s.get("channels").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 p.abitrate = s.get("bit_rate").and_then(parse_u64_json).unwrap_or(0);
             }
@@ -486,6 +609,31 @@ pub(crate) fn video_copy_ok(p: &Probe, cfg: &Config, query: &str) -> bool {
     true
 }
 
+/// Requested audio track (`audioTrack=N`, 0-based among audio streams). Out-of-range
+/// or missing values fall back to the first audio track.
+pub(crate) fn selected_audio_track(p: &Probe, query: &str) -> usize {
+    let n = query_u32(query, &["audioTrack", "audioStreamIndex"]).unwrap_or(0) as usize;
+    if n < p.audio_tracks.len() {
+        n
+    } else {
+        0
+    }
+}
+
+/// Probe summary adjusted to the selected audio track, so copy/transcode decisions
+/// and codec strings describe the track that is actually mapped.
+pub(crate) fn probe_for_audio(p: &Probe, query: &str) -> Probe {
+    let n = selected_audio_track(p, query);
+    let mut q = p.clone();
+    if n > 0 {
+        if let Some((codec, ch)) = p.audio_tracks.get(n) {
+            q.acodec = codec.clone();
+            q.channels = *ch;
+        }
+    }
+    q
+}
+
 pub(crate) fn audio_copy_ok(p: &Probe, query: &str) -> bool {
     if !p.ok || p.acodec.is_empty() {
         return false;
@@ -534,8 +682,9 @@ pub(crate) fn roku_job_id(url: &str, query: &str) -> String {
     let allow_hdr = query_bool(query, &["allowHdr"]);
     let allow_dovi = query_bool(query, &["allowDoVi"]);
     let allow_10 = query_bool(query, &["allow10bit"]);
+    let audio_track = query_u32(query, &["audioTrack", "audioStreamIndex"]).unwrap_or(0);
     let key = format!(
-        "{}|vc={}|mw={}|ac={}|mc={}|bd={}|sdv={}|fv={}|hdr={}|dv={}|b10={}",
+        "{}|vc={}|mw={}|ac={}|mc={}|bd={}|sdv={}|fv={}|hdr={}|dv={}|b10={}|at={}",
         url,
         vcodecs.join(","),
         max_w,
@@ -547,6 +696,7 @@ pub(crate) fn roku_job_id(url: &str, query: &str) -> String {
         allow_hdr as u8,
         allow_dovi as u8,
         allow_10 as u8,
+        audio_track,
     );
     crate::util::hash_id(&key)
 }
@@ -555,6 +705,8 @@ pub(crate) fn roku_job_id(url: &str, query: &str) -> String {
 /// optional RESOLUTION) for the actual output of a job.
 pub(crate) fn master_stream_inf(cfg: &Config, p: &Probe, query: &str) -> String {
     let copy_v = video_copy_ok(p, cfg, query);
+    let sel = probe_for_audio(p, query);
+    let p = &sel;
     let copy_a = audio_copy_ok(p, query);
     let dovi_plan = dovi_strip_plan(p, query);
     let eff_max_w = effective_max_width(cfg, query);
@@ -732,6 +884,8 @@ fn ffmpeg_args(
     let s = |x: &str| x.to_string();
     let mut a = vec![s("-nostdin"), s("-hide_banner"), s("-v"), s("error")];
     let copy_v = video_copy_ok(p, cfg, query);
+    let sel = probe_for_audio(p, query);
+    let p = &sel;
     let dovi_plan = dovi_strip_plan(p, query);
     let hwdec = match cfg.hwdecode.as_str() {
         "none" => s("none"),
@@ -762,9 +916,35 @@ fn ffmpeg_args(
     } else if encoder == "h264_vaapi" && !copy_v {
         a.extend([s("-vaapi_device"), cfg.vaapi_device.clone()]);
     }
-    let start_sec = start_seg as u64 * SEG_DUR;
+    let nominal_start = start_seg as u64 * SEG_DUR;
+    // Copied video is split on source keyframes, and the muxer cuts a new
+    // segment at the first keyframe at or after k * SEG_DUR. Segment N of a
+    // run from 0 therefore does not always start at N * SEG_DUR. Seeking to
+    // N * SEG_DUR then lands on an earlier keyframe and every later segment
+    // is shifted. Start at the keyframe where segment N really begins.
+    let start_sec_f = if copy_v && start_seg > 0 {
+        p.copy_seg_starts
+            .get(start_seg)
+            .copied()
+            .unwrap_or(nominal_start as f64)
+    } else {
+        nominal_start as f64
+    };
+    let start_sec = nominal_start;
+    // Stream copy with input seeking lands on the keyframe *before* an exact
+    // keyframe timestamp, so a seek restart began one segment early and the
+    // segment numbers no longer matched their content. With B-frames the
+    // demuxer needs to land past the keyframe by roughly the reorder delay
+    // (about 0.16 s observed for 2 B-frames), so aim 0.25 s past the segment
+    // start and shift output timestamps by the same amount. Copied segments
+    // then hold the same content as a run started from segment 0.
+    let seek_eps = if copy_v && start_sec > 0 {
+        COPY_SEEK_EPS
+    } else {
+        0.0
+    };
     if start_sec > 0 {
-        a.extend([s("-ss"), start_sec.to_string()]);
+        a.extend([s("-ss"), format!("{:.3}", start_sec_f + seek_eps)]);
     }
     a.extend([
         s("-i"),
@@ -772,7 +952,7 @@ fn ffmpeg_args(
         s("-map"),
         s("0:v:0"),
         s("-map"),
-        s("0:a:0?"),
+        format!("0:a:{}?", selected_audio_track(p, query)),
         s("-sn"),
         s("-dn"),
     ]);
@@ -882,7 +1062,10 @@ fn ffmpeg_args(
     }
     let vod = p.duration > 0.0;
     if start_sec > 0 {
-        a.extend([s("-output_ts_offset"), start_sec.to_string()]);
+        a.extend([
+            s("-output_ts_offset"),
+            format!("{:.3}", start_sec_f + seek_eps),
+        ]);
     }
     a.extend([s("-f"), s("hls"), s("-hls_time"), SEG_DUR.to_string()]);
     if !vod {
@@ -1030,6 +1213,40 @@ fn encode_head(dir: &Path, start_seg: usize) -> usize {
         m += 1;
     }
     m.saturating_sub(1).max(start_seg)
+}
+
+/// True when `seg` is numbered past the last segment a stream-copy run
+/// produces. Unknown boundaries (fewer than 2 starts) never count as past.
+pub(crate) fn copy_segment_past_end(starts: &[f64], seg: usize) -> bool {
+    starts.len() >= 2 && seg >= starts.len()
+}
+
+/// Playlist for stream-copy VOD whose segment boundaries follow source
+/// keyframes. Uses the simulated boundaries when known, otherwise the fixed
+/// 2 s grid.
+pub(super) fn build_copy_vod_playlist(duration: f64, starts: &[f64], prefix: &str) -> String {
+    if starts.len() < 2 {
+        return build_vod_playlist(duration, prefix);
+    }
+    let base = starts[0];
+    let end = base + duration;
+    let mut durs: Vec<f64> = Vec::with_capacity(starts.len());
+    for (i, st) in starts.iter().enumerate() {
+        let next = starts.get(i + 1).copied().unwrap_or(end);
+        durs.push((next - st).max(0.001));
+    }
+    let target = durs.iter().cloned().fold(0.0, f64::max).ceil().max(1.0) as u64;
+    let mut out = String::with_capacity(starts.len() * 32 + 160);
+    out.push_str("#EXTM3U\n#EXT-X-VERSION:3\n");
+    out.push_str(&format!("#EXT-X-TARGETDURATION:{}\n", target));
+    out.push_str(
+        "#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n",
+    );
+    for (i, d) in durs.iter().enumerate() {
+        out.push_str(&format!("#EXTINF:{:.3},\n{}seg{}.ts\n", d, prefix, i));
+    }
+    out.push_str("#EXT-X-ENDLIST\n");
+    out
 }
 
 pub(super) fn build_vod_playlist(duration: f64, prefix: &str) -> String {
@@ -1199,6 +1416,7 @@ pub(super) async fn start_job_for(
             last_req_seg: 0,
             cache_tracking: std::sync::Mutex::new(CacheTracking::default()),
             route,
+            copy_segments_done: false,
         },
     );
     if watch {
@@ -1265,6 +1483,26 @@ pub(super) async fn serve_file(app: &Shared, id: &str, name: &str) -> Response {
         }
     };
     let path = dir.join(name);
+    // Stream-copy VOD playlists list only the segments the muxer really
+    // produces. A request past that list (a stale synthetic playlist, or a
+    // client counting on the 2 s grid) used to restart ffmpeg near the end,
+    // which wrote an earlier segment's content under the requested number.
+    // Answer 404 instead, and never serve a leftover file with that number.
+    if vod {
+        if let Some(req_seg) = parse_seg_num(name) {
+            ensure_copy_segments(app, id).await;
+            let past_end = app
+                .jobs
+                .lock()
+                .await
+                .get(id)
+                .map(|j| copy_segment_past_end(&j.probe.copy_seg_starts, req_seg))
+                .unwrap_or(false);
+            if past_end {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+        }
+    }
     // Segment cache: prefer the cached copy (it is never the audio-early first segment
     // of a seek run), and remember where the client is so the worker keeps ffmpeg ahead.
     let cache_key = app
@@ -1344,6 +1582,7 @@ pub(super) async fn serve_file(app: &Shared, id: &str, name: &str) -> Response {
                 }
             };
             if need_seek {
+                ensure_copy_segments(app, id).await;
                 pending_seek.store(req_seg, Ordering::SeqCst);
                 let _guard = seek_lock.lock().await;
                 if !path.exists() {
@@ -1517,7 +1756,7 @@ fn profile_string(app: &Shared, p: &Probe, encoder: &str, query: &str, route: &s
         max_ch,
         allowed.join(",").to_ascii_lowercase(),
         SEG_DUR
-    )
+    ) + &format!("|at={}", selected_audio_track(p, query))
 }
 
 async fn source_validators(app: &Shared, url: &str) -> String {
@@ -1722,6 +1961,7 @@ async fn first_gap(
 
 /// Start ffmpeg at segment `start` for job `id`.
 async fn restart_at(app: &Shared, id: &str, start: usize, why: &str) {
+    ensure_copy_segments(app, id).await;
     let start = start.saturating_sub(1);
     let mut jobs = app.jobs.lock().await;
     let Some(j) = jobs.get_mut(id) else { return };
@@ -1860,5 +2100,72 @@ async fn preserve_before_overwrite(app: &Shared, j: &Job, n: usize) {
                 app.seg_cache.put(key, n, &d).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rs51_tests {
+    use super::*;
+
+    #[test]
+    fn audio_track_selection() {
+        let p = Probe {
+            audio_tracks: vec![("aac".into(), 2), ("ac3".into(), 6), ("aac".into(), 2)],
+            ..Default::default()
+        };
+        assert_eq!(selected_audio_track(&p, ""), 0);
+        assert_eq!(selected_audio_track(&p, "audioTrack=1"), 1);
+        assert_eq!(selected_audio_track(&p, "audioTrack=7"), 0);
+        let q = probe_for_audio(&p, "audioTrack=1");
+        assert_eq!(q.acodec, "ac3");
+        assert_eq!(q.channels, 6);
+    }
+}
+
+#[cfg(test)]
+mod rs51_copy_tests {
+    use super::*;
+
+    #[test]
+    fn copy_segments_follow_muxer_grid() {
+        // DV P8.1 loop sample: first GOP 1.872 s is not split, later GOPs are.
+        let kf = [
+            0.0, 1.872, 3.872, 5.872, 8.075, 9.947, 11.947, 13.947, 16.150, 18.022,
+        ];
+        let starts = simulate_copy_segments(0.0, &kf);
+        assert_eq!(
+            starts,
+            vec![0.0, 3.872, 5.872, 8.075, 9.947, 11.947, 13.947, 16.150, 18.022]
+        );
+    }
+
+    #[test]
+    fn copy_segments_regular_two_second_gop() {
+        let kf: Vec<f64> = (0..10).map(|i| i as f64 * 2.0).collect();
+        let starts = simulate_copy_segments(0.0, &kf);
+        assert_eq!(starts, kf);
+    }
+
+    #[test]
+    fn copy_segment_past_real_end_is_out_of_range() {
+        // HDR10 stripDoVi sample: 323 s, muxer writes 159 segments while the
+        // fixed 2 s grid would advertise 162. Indices 159..161 are past the end.
+        let starts: Vec<f64> = (0..159).map(|i| i as f64 * 2.03).collect();
+        assert!(!copy_segment_past_end(&starts, 158));
+        assert!(copy_segment_past_end(&starts, 159));
+        assert!(copy_segment_past_end(&starts, 161));
+        assert!(!copy_segment_past_end(&[], 500));
+        let pl = build_copy_vod_playlist(323.0, &starts, "");
+        assert!(pl.contains("seg158.ts"));
+        assert!(!pl.contains("seg159.ts"));
+    }
+
+    #[test]
+    fn copy_playlist_lists_real_segments_only() {
+        let pl = build_copy_vod_playlist(10.0, &[0.0, 3.872, 5.872, 8.075], "s/x/");
+        assert_eq!(pl.matches("#EXTINF").count(), 4);
+        assert!(pl.contains("#EXTINF:3.872,\ns/x/seg0.ts"));
+        assert!(pl.contains("#EXTINF:1.925,\ns/x/seg3.ts"));
+        assert!(pl.contains("#EXT-X-TARGETDURATION:4"));
     }
 }

@@ -46,6 +46,7 @@ fn job(app: &App, name: &str, route: &'static str, encoder: &str) -> crate::hls:
         last_req_seg: 0,
         cache_tracking: Mutex::new(crate::hls::CacheTracking::default()),
         route,
+        copy_segments_done: false,
     }
 }
 

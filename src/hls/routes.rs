@@ -1,8 +1,9 @@
 //! HTTP route handlers for /roku.m3u8, /s/:id/:name, /stop, and /hlsv2/*.
 
 use super::{
-    build_vod_playlist, extract_dovi_info, ffprobe_json, kill_all_jobs, kill_job, m3u8,
-    master_stream_inf, roku_job_id, segments, serve_file, start_job_for, wait_playlist, ProbeCache,
+    build_copy_vod_playlist, ensure_copy_segments, extract_dovi_info, ffprobe_json, kill_all_jobs,
+    kill_job, m3u8, master_stream_inf, roku_job_id, segments, serve_file, start_job_for,
+    wait_playlist, ProbeCache,
 };
 use crate::util::{query_url, random_token, safe_id};
 use crate::Shared;
@@ -61,7 +62,15 @@ pub async fn roku_m3u8(State(app): State<Shared>, RawQuery(q): RawQuery) -> Resp
             kill_job(&app, &id, "failed (no segments)").await;
             return (StatusCode::UNPROCESSABLE_ENTITY, "no segments").into_response();
         }
-        return m3u8(build_vod_playlist(dur, &format!("s/{}/", id)));
+        ensure_copy_segments(&app, &id).await;
+        let starts = app
+            .jobs
+            .lock()
+            .await
+            .get(&id)
+            .map(|j| j.probe.copy_seg_starts.clone())
+            .unwrap_or_default();
+        return m3u8(build_copy_vod_playlist(dur, &starts, &format!("s/{}/", id)));
     }
     let txt = tokio::fs::read_to_string(dir.join("index.m3u8"))
         .await
@@ -223,7 +232,15 @@ pub async fn hlsv2_media(
         if !dir.join("seg0.ts").exists() {
             return (StatusCode::INTERNAL_SERVER_ERROR, "no segments").into_response();
         }
-        return m3u8(build_vod_playlist(dur, ""));
+        ensure_copy_segments(&app, &id).await;
+        let starts = app
+            .jobs
+            .lock()
+            .await
+            .get(&id)
+            .map(|j| j.probe.copy_seg_starts.clone())
+            .unwrap_or_default();
+        return m3u8(build_copy_vod_playlist(dur, &starts, ""));
     }
     let txt = tokio::fs::read_to_string(dir.join("index.m3u8"))
         .await
@@ -364,7 +381,34 @@ pub async fn hlsv2_probe(State(app): State<Shared>, RawQuery(q): RawQuery) -> Re
                     .and_then(|x| x.as_str())
                     .and_then(|x| x.parse::<u64>().ok())
                     .unwrap_or(0));
-            } else if kind == "attachment" {
+            }
+            let dflag = |k: &str| -> bool {
+                s.get("disposition")
+                    .and_then(|d| d.get(k))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    != 0
+            };
+            o["default"] = serde_json::json!(dflag("default"));
+            o["forced"] = serde_json::json!(dflag("forced"));
+            if kind == "audio" {
+                o["commentary"] = serde_json::json!(dflag("comment"));
+                o["hearingImpaired"] = serde_json::json!(dflag("hearing_impaired"));
+                o["visualImpaired"] = serde_json::json!(dflag("visual_impaired"));
+            } else if kind == "subtitle" {
+                let codec = s.get("codec_name").and_then(|c| c.as_str()).unwrap_or("");
+                let bitmap = matches!(
+                    codec,
+                    "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub"
+                );
+                o["hearingImpaired"] = serde_json::json!(dflag("hearing_impaired"));
+                o["bitmap"] = serde_json::json!(bitmap);
+                o["text"] = serde_json::json!(!bitmap);
+                if !bitmap {
+                    o["vtt"] = serde_json::json!(format!("/embedded/{}.vtt", id));
+                }
+            }
+            if kind == "attachment" {
                 let tag = |key: &str| -> Option<&str> {
                     tags.as_object()?
                         .iter()

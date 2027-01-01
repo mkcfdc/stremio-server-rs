@@ -1,7 +1,7 @@
 //! Pure-Rust on-demand streamer for stored (uncompressed, unencrypted)
 //! single- and multi-volume RAR4 and RAR5 archives over NZB/NNTP.
 
-use super::parser::{is_sample_like, is_video};
+use super::parser::{has_sample_token, is_video};
 use super::stream::{probe_file, read_bytes_at, read_chunk_at, NzbFileMeta};
 use super::{NntpServerCfg, NzbFile};
 use crate::Shared;
@@ -294,12 +294,16 @@ fn parse_volume_entries(buf: &[u8]) -> Result<(RarFormat, Vec<RarFileEntry>), Ra
 fn pick_target_entry(entries: &[RarFileEntry]) -> Option<&RarFileEntry> {
     let videos: Vec<&RarFileEntry> = entries
         .iter()
-        .filter(|e| is_video(&e.name) && !is_sample_like(&e.name, e.unp_size))
+        .filter(|e| is_video(&e.name) && !has_sample_token(&e.name))
         .collect();
     if let Some(best) = videos.into_iter().max_by_key(|e| e.unp_size) {
         return Some(best);
     }
-    entries.iter().max_by_key(|e| e.unp_size)
+    // No real video inside: do not fall back to a sample clip.
+    entries
+        .iter()
+        .filter(|e| !has_sample_token(&e.name))
+        .max_by_key(|e| e.unp_size)
 }
 
 /// Probe volume 0 of a RAR set to construct a lazy on-demand `RarArchive`.

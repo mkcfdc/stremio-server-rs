@@ -433,3 +433,81 @@ async fn private_mode_uses_server_configured_nntp_file() {
 
     let _ = tokio::fs::remove_dir_all(&tmp).await;
 }
+
+fn test_file(name: &str, size: u64) -> NzbFile {
+    NzbFile {
+        name: name.to_string(),
+        segments: Vec::new(),
+        estimated_size: size,
+    }
+}
+
+#[test]
+fn sample_token_matches_release_sample_names() {
+    use super::parser::has_sample_token;
+    assert!(has_sample_token(
+        "the.further.mis-adventures.of.cliff.booth.2026.polish.1080p.web.h264-flame-sample.mkv"
+    ));
+    assert!(has_sample_token("Movie.2020.1080p.SAMPLE.mkv"));
+    assert!(has_sample_token("Sample/movie.mkv"));
+    assert!(has_sample_token("movie_sample.mkv"));
+    assert!(!has_sample_token("Sampleton.2020.1080p.mkv"));
+    assert!(!has_sample_token("Movie.2020.1080p.mkv"));
+}
+
+#[test]
+fn large_sample_loses_to_rar_set_with_the_real_video() {
+    use super::parser::{pick_playback_file, PlaybackPick};
+    // Real case: the sample is ~55 MiB (over the old 50 MiB cutoff) and the movie is in RAR volumes.
+    let files = vec![
+        test_file("release.nfo", 5_686),
+        test_file(
+            "the.further.mis-adventures.of.cliff.booth.2026.polish.1080p.web.h264-flame-sample.mkv",
+            57_469_291,
+        ),
+        test_file("release.r00", 103_291_768),
+        test_file("release.r01", 103_179_819),
+        test_file("release.rar", 103_291_829),
+        test_file("abc.par2", 297_731),
+    ];
+    assert_eq!(pick_playback_file(&files), PlaybackPick::Index(4));
+}
+
+#[test]
+fn sample_loses_to_a_real_loose_video_even_when_larger() {
+    use super::parser::{pick_playback_file, PlaybackPick};
+    let files = vec![
+        test_file("movie-sample.mkv", 900_000_000),
+        test_file("movie.mkv", 800_000_000),
+    ];
+    assert_eq!(pick_playback_file(&files), PlaybackPick::Index(1));
+}
+
+#[test]
+fn only_a_sample_is_rejected() {
+    use super::parser::{pick_playback_file, PlaybackPick};
+    let files = vec![
+        test_file("movie-sample.mkv", 57_469_291),
+        test_file("movie.nfo", 1_000),
+        test_file("movie.sfv", 200),
+        test_file("movie.vol-01.par2", 40_000),
+    ];
+    assert_eq!(pick_playback_file(&files), PlaybackPick::OnlySample);
+    let small = vec![test_file("movie.sample.mkv", 10_000_000)];
+    assert_eq!(pick_playback_file(&small), PlaybackPick::OnlySample);
+}
+
+#[test]
+fn plain_release_still_picks_largest_video_or_first_rar() {
+    use super::parser::{pick_playback_file, PlaybackPick};
+    let loose = vec![
+        test_file("movie.mkv", 9_000_000_000),
+        test_file("movie.par2", 10),
+    ];
+    assert_eq!(pick_playback_file(&loose), PlaybackPick::Index(0));
+    let rar = vec![
+        test_file("movie.part02.rar", 15_000_000),
+        test_file("movie.part01.rar", 15_000_000),
+    ];
+    assert_eq!(pick_playback_file(&rar), PlaybackPick::Index(1));
+}

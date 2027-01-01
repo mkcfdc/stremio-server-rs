@@ -40,8 +40,9 @@ use cache::SegmentCache;
 use nntp::NntpPool;
 pub use parser::parse_nzb_xml;
 use parser::{
-    archive_type_of, decode_nzb_bytes, is_sample_like, is_video, load_local_nntp_servers, nzb_urls,
-    parse_servers_from_json, rar_volume_sort_key, resolve_effective_servers,
+    archive_type_of, decode_nzb_bytes, has_sample_token, is_sample_like, is_video,
+    load_local_nntp_servers, nzb_urls, parse_servers_from_json, pick_playback_file,
+    rar_volume_sort_key, resolve_effective_servers, PlaybackPick,
 };
 use rar::{probe_rar_archive, RarArchive, RarProbeError};
 pub(crate) use stats::NntpSummary;
@@ -189,7 +190,7 @@ async fn create_compressed(
         let mut files = parse_nzb_xml(&txt);
         let videos: Vec<_> = files
             .iter()
-            .filter(|f| is_video(&f.name) && !is_sample_like(&f.name, f.estimated_size))
+            .filter(|f| is_video(&f.name) && !has_sample_token(&f.name))
             .cloned()
             .collect();
         let archives: Vec<_> = files
@@ -203,7 +204,8 @@ async fn create_compressed(
         } else if !archives.is_empty() {
             files = archives;
         } else {
-            files.retain(|f| is_video(&f.name));
+            // Only sample clips (or nothing playable): not a usable release.
+            files.retain(|f| is_video(&f.name) && !has_sample_token(&f.name));
         }
         if !files.is_empty() {
             all_files = files;
@@ -544,35 +546,24 @@ async fn nzb_stream_inner(
             })
         })
         .unwrap_or_else(|| {
-            // Prefer largest non-sample video, else first RAR volume, else largest file.
-            entry
-                .files
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| is_video(&f.name) && !is_sample_like(&f.name, f.estimated_size))
-                .max_by_key(|(_, f)| f.estimated_size)
-                .map(|(i, _)| i)
-                .or_else(|| {
-                    entry
-                        .files
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| archive_type_of(&f.name) == Some("rar"))
-                        .min_by_key(|(_, f)| rar_volume_sort_key(&f.name))
-                        .map(|(i, _)| i)
-                })
-                .or_else(|| {
-                    entry
-                        .files
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| !diag::is_recovery_file(&f.name))
-                        .max_by_key(|(_, f)| f.estimated_size)
-                        .map(|(i, _)| i)
-                })
-                .unwrap_or(0)
+            // Prefer largest non-sample video, else first RAR volume, else largest
+            // non-recovery file. Never a sample while a real video or RAR exists.
+            match pick_playback_file(&entry.files) {
+                PlaybackPick::Index(i) => i,
+                PlaybackPick::OnlySample | PlaybackPick::Nothing => usize::MAX,
+            }
         });
 
+    if file_idx == usize::MAX && explicit_idx.is_none() {
+        let only_sample = pick_playback_file(&entry.files) == PlaybackPick::OnlySample;
+        if only_sample {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "NZB contains only a sample clip, not the full video",
+            )
+                .into_response();
+        }
+    }
     let Some(file) = entry.files.get(file_idx) else {
         return (StatusCode::NOT_FOUND, "file index out of range").into_response();
     };

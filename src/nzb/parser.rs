@@ -444,16 +444,69 @@ pub(super) fn is_video(name: &str) -> bool {
     .any(|e| n.ends_with(e))
 }
 
-pub(super) fn is_sample_like(name: &str, estimated_size: u64) -> bool {
-    if estimated_size >= 50 * 1024 * 1024 {
-        return false;
-    }
+/// True when "sample" appears as its own token in the file name, e.g.
+/// "movie-sample.mkv", "movie.sample.mkv" or "Sample/movie.mkv".
+/// Unlike is_sample_like, this ignores the size: 1080p samples are often larger than 50 MiB.
+pub(super) fn has_sample_token(name: &str) -> bool {
     static RE_SAMPLE: OnceLock<regex::Regex> = OnceLock::new();
     RE_SAMPLE
         .get_or_init(|| {
-            regex::Regex::new(r"(?i)(^|[.\s_\-()\[\]])sample([.\s_\-()\[\]]|$)").expect("re")
+            regex::Regex::new(r"(?i)(^|[.\s_\-()\[\]/])sample([.\s_\-()\[\]/]|$)").expect("re")
         })
         .is_match(name)
+}
+
+pub(super) fn is_sample_like(name: &str, estimated_size: u64) -> bool {
+    // Files of 50 MiB or more stay candidates here; playback selection still prefers a
+    // RAR set or a non-sample video over a sample-named file (see pick_playback_file).
+    if estimated_size >= 50 * 1024 * 1024 {
+        return false;
+    }
+    has_sample_token(name)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PlaybackPick {
+    Index(usize),
+    /// The only playable content is a sample clip.
+    OnlySample,
+    Nothing,
+}
+
+/// Choose the file to stream when the client did not name one.
+/// Order: largest video whose name is not a sample, then the first RAR volume
+/// (the real video is often packed), then the largest other non-recovery file
+/// that is not a sample. A sample is never chosen while a real video or RAR exists.
+pub(super) fn pick_playback_file(files: &[NzbFile]) -> PlaybackPick {
+    if let Some((i, _)) = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| is_video(&f.name) && !has_sample_token(&f.name))
+        .max_by_key(|(_, f)| f.estimated_size)
+    {
+        return PlaybackPick::Index(i);
+    }
+    if let Some((i, _)) = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| archive_type_of(&f.name) == Some("rar"))
+        .min_by_key(|(_, f)| rar_volume_sort_key(&f.name))
+    {
+        return PlaybackPick::Index(i);
+    }
+    let is_sample_video = |f: &NzbFile| is_video(&f.name) && has_sample_token(&f.name);
+    if let Some((i, _)) = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !super::diag::is_recovery_file(&f.name) && !is_sample_video(f))
+        .max_by_key(|(_, f)| f.estimated_size)
+    {
+        return PlaybackPick::Index(i);
+    }
+    if files.iter().any(is_sample_video) {
+        return PlaybackPick::OnlySample;
+    }
+    PlaybackPick::Nothing
 }
 
 /// Load server-side NNTP provider config from env vars (STREMIO_RS_NNTP_*) and/or

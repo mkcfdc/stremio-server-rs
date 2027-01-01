@@ -56,9 +56,30 @@ pub(super) async fn fetch_head(
         None,
     )
     .await?;
+    let mut name = yenc_name(&seg.message_id);
+    if name.is_none() {
+        // Served from the disk cache, which does not store the yEnc name:
+        // read the article once more to learn it.
+        for srv in servers {
+            if let Ok(raw) = app
+                .nzb
+                .pool
+                .fetch_body_with_opts(srv, &seg.message_id, Priority::Demand, None, None)
+                .await
+            {
+                if let Ok(part) = super::parser::decode_yenc_part(&raw) {
+                    if let Some(n) = part.name {
+                        remember_yenc_name(&seg.message_id, &n);
+                        name = Some(n);
+                    }
+                }
+                break;
+            }
+        }
+    }
     Ok(Head {
         data: cached.data.to_vec(),
-        yenc_name: yenc_name(&seg.message_id),
+        yenc_name: name,
     })
 }
 

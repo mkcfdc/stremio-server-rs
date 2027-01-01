@@ -350,6 +350,28 @@ impl SegmentCache {
         }
     }
 
+    pub(super) async fn disk_available(&self, base: &Path) -> bool {
+        self.ensure_disk_dir(Some(base)).await.is_some()
+    }
+
+    /// Decoded size if this segment is stored on disk.
+    pub(super) async fn disk_segment_size(&self, key: &str, base: &Path) -> Option<u64> {
+        let dir = self.ensure_disk_dir(Some(base)).await?;
+        let fname = Self::disk_filename(key);
+        let tick = self.tick();
+        let mut d = self.disk.lock().await;
+        let e = d.map.get_mut(&fname)?;
+        if tokio::fs::metadata(dir.join(&fname)).await.is_err() {
+            return None;
+        }
+        e.last_touch = tick;
+        Some(e.size.saturating_sub(17))
+    }
+
+    pub(super) async fn memory_segment(&self, key: &str) -> Option<CachedSegment> {
+        self.mem.lock().await.map.get(key).map(|e| e.seg.clone())
+    }
+
     /// Single-flight helper: returns `Ok(seg)` from cache or runs `fetch` once
     /// across concurrent callers for the same `key`.
     pub async fn get_or_fetch<F, Fut>(

@@ -87,6 +87,7 @@ fn build_router(app: Shared) -> Router {
                 .head(|s, k, q, m, h| nzb::nzb_stream(s, Some(k), q, m, h)),
         )
         .route("/nzb/check", axum::routing::post(nzb::nzb_check))
+        .route("/nzb/prewarm", axum::routing::post(nzb::nzb_prewarm))
         .route_layer(DefaultBodyLimit::max(app.cfg.nzb_max_bytes));
     let router = Router::new()
         .route("/", get(routes::root_redirect))

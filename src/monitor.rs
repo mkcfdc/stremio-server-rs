@@ -108,6 +108,26 @@ struct Previous {
     nzb_stored: u64,
 }
 
+/// Whether any media stream or conversion is currently active.
+pub(crate) fn is_busy(app: &App) -> bool {
+    let c = &app.monitor.counters;
+    if c.active_streams.load(R) > 0 || c.nzb.active.load(R) > 0 {
+        return true;
+    }
+    if app
+        .torrents
+        .as_ref()
+        .is_some_and(|t| t.monitor_summary().active > 0)
+    {
+        return true;
+    }
+    match app.jobs.try_lock() {
+        Ok(mut jobs) => jobs.values_mut().any(crate::hls::monitor_job_running),
+        // A busy jobs lock is treated as activity; prewarming can wait.
+        Err(_) => true,
+    }
+}
+
 pub(crate) fn parse_enabled(v: &str) -> bool {
     !matches!(
         v.trim().to_ascii_lowercase().as_str(),

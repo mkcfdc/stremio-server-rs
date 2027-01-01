@@ -16,6 +16,8 @@ mod diag;
 mod monitor_tests;
 mod nntp;
 mod parser;
+mod prewarm;
+pub use prewarm::nzb_prewarm;
 mod rar;
 mod stats;
 mod stream;
@@ -112,6 +114,7 @@ impl NzbEntry {
 }
 
 pub struct NzbManager {
+    pub(crate) activity: prewarm::Activity,
     pub entries: Mutex<HashMap<String, NzbEntry>>,
     pub pool: Arc<NntpPool>,
     pub cache: Arc<SegmentCache>,
@@ -120,6 +123,7 @@ pub struct NzbManager {
 impl NzbManager {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            activity: prewarm::Activity::default(),
             entries: Mutex::new(HashMap::new()),
             pool: NntpPool::new(),
             cache: SegmentCache::new(),
@@ -476,68 +480,192 @@ pub async fn nzb_create(
     Json(json!({ "key": key, "files": file_list })).into_response()
 }
 
+const MAX_CHECK_SAMPLES: usize = 100;
+
+fn default_check_samples() -> usize {
+    std::env::var("STREMIO_RS_NZB_CHECK_SAMPLES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(20)
+        .clamp(1, MAX_CHECK_SAMPLES)
+}
+
+/// Segments in playback order: the main video, or the RAR volumes from the first.
+fn playback_segments(files: &[NzbFile], idx: usize) -> Vec<&NzbSegment> {
+    if archive_type_of(&files[idx].name) == Some("rar") {
+        let mut vols: Vec<&NzbFile> = files
+            .iter()
+            .filter(|f| archive_type_of(&f.name) == Some("rar") && !f.segments.is_empty())
+            .collect();
+        vols.sort_by_key(|f| rar_volume_sort_key(&f.name));
+        if !vols.is_empty() {
+            return vols.into_iter().flat_map(|f| f.segments.iter()).collect();
+        }
+    }
+    files[idx].segments.iter().collect()
+}
+
 fn pick_sample_message_ids(
     files: &[NzbFile],
     sample_limit: usize,
 ) -> Result<Vec<String>, &'static str> {
-    let pick = pick_playback_file(files);
-    let idx = match pick {
+    let idx = match pick_playback_file(files) {
         PlaybackPick::Index(i) => i,
         PlaybackPick::OnlySample => return Err("sample-only"),
         PlaybackPick::Nothing => return Err("no-video"),
     };
-    let limit = sample_limit.clamp(1, 10);
-    let mut mids: Vec<String> = Vec::new();
-    fn push_unique(mids: &mut Vec<String>, mid: &str) {
-        if !mid.is_empty() && !mids.iter().any(|m| m == mid) {
-            mids.push(mid.to_string());
-        }
-    }
-
-    if archive_type_of(&files[idx].name) == Some("rar") {
-        let mut rar_vols: Vec<usize> = files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| archive_type_of(&f.name) == Some("rar") && !f.segments.is_empty())
-            .map(|(i, _)| i)
-            .collect();
-        rar_vols.sort_by_key(|&i| rar_volume_sort_key(&files[i].name));
-        if !rar_vols.is_empty() {
-            let first = &files[rar_vols[0]].segments;
-            if let Some(s) = first.first() {
-                push_unique(&mut mids, &s.message_id);
-            }
-            let mid_vol = &files[rar_vols[rar_vols.len() / 2]].segments;
-            if !mid_vol.is_empty() {
-                push_unique(&mut mids, &mid_vol[mid_vol.len() / 2].message_id);
-            }
-            let last_vol = &files[*rar_vols.last().unwrap()].segments;
-            if let Some(s) = last_vol.last() {
-                push_unique(&mut mids, &s.message_id);
-            }
-        }
-    }
-
-    if mids.is_empty() {
-        let segs = &files[idx].segments;
-        if let Some(s) = segs.first() {
-            push_unique(&mut mids, &s.message_id);
-        }
-        if segs.len() > 2 {
-            push_unique(&mut mids, &segs[segs.len() / 2].message_id);
-        }
-        if segs.len() > 1 {
-            if let Some(s) = segs.last() {
-                push_unique(&mut mids, &s.message_id);
-            }
-        }
-    }
-
-    mids.truncate(limit);
-    if mids.is_empty() {
+    let segs: Vec<&NzbSegment> = playback_segments(files, idx)
+        .into_iter()
+        .filter(|s| !s.message_id.is_empty())
+        .collect();
+    if segs.is_empty() {
         return Err("no-segments");
     }
+    let count = sample_limit.clamp(1, MAX_CHECK_SAMPLES).min(segs.len());
+    let mut mids: Vec<String> = Vec::with_capacity(count);
+    for i in 0..count {
+        let pos = if count == 1 {
+            0
+        } else {
+            i * (segs.len() - 1) / (count - 1)
+        };
+        let mid = &segs[pos].message_id;
+        if !mids.contains(mid) {
+            mids.push(mid.clone());
+        }
+    }
     Ok(mids)
+}
+
+#[derive(Default)]
+struct CheckCounts {
+    present: usize,
+    missing: usize,
+    errors: usize,
+    early_stopped: bool,
+    timed_out: bool,
+}
+
+/// Check one pipelined batch and forward unavailable articles to the next
+/// provider as soon as they are reported, without waiting for the rest of the batch.
+fn check_provider_pipeline(
+    pool: Arc<NntpPool>,
+    servers: Arc<Vec<NntpServerCfg>>,
+    provider: usize,
+    pending: Vec<(String, bool)>,
+    tx: tokio::sync::mpsc::UnboundedSender<Option<bool>>,
+) -> futures_util::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        if pending.is_empty() || provider >= servers.len() {
+            return;
+        }
+        let ids: Vec<String> = pending.iter().map(|(m, _)| m.clone()).collect();
+        let (report_tx, mut report_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(usize, Result<bool, String>)>();
+        let pipeline = async {
+            let mut report = |i, r| {
+                let _ = report_tx.send((i, r));
+            };
+            pool.stat_pipeline(&servers[provider], &ids, &mut report)
+                .await;
+            drop(report_tx);
+        };
+        let failover = async {
+            while let Some(first) = report_rx.recv().await {
+                let mut next = Vec::new();
+                let mut current = Some(first);
+                while let Some((i, r)) = current.take() {
+                    match r {
+                        Ok(true) => {
+                            let _ = tx.send(Some(true));
+                        }
+                        other => {
+                            let saw_error = pending[i].1 || other.is_err();
+                            if provider + 1 == servers.len() {
+                                let _ = tx.send(if saw_error { None } else { Some(false) });
+                            } else {
+                                next.push((pending[i].0.clone(), saw_error));
+                            }
+                        }
+                    }
+                    current = report_rx.try_recv().ok();
+                }
+                if !next.is_empty() {
+                    check_provider_pipeline(
+                        pool.clone(),
+                        servers.clone(),
+                        provider + 1,
+                        next,
+                        tx.clone(),
+                    )
+                    .await;
+                }
+            }
+        };
+        tokio::join!(pipeline, failover);
+    })
+}
+
+async fn check_articles(
+    pool: Arc<NntpPool>,
+    servers: Arc<Vec<NntpServerCfg>>,
+    mids: Vec<String>,
+    deadline: Duration,
+) -> CheckCounts {
+    let total = mids.len();
+    // Two interleaved pipelines keep larger checks fast without opening many connections.
+    let workers = if total > 6 {
+        servers
+            .first()
+            .map(|s| s.max_conns.clamp(1, 2))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<bool>>();
+    let mut tasks = tokio::task::JoinSet::new();
+    for w in 0..workers {
+        let batch: Vec<String> = mids.iter().skip(w).step_by(workers).cloned().collect();
+        let pool = pool.clone();
+        let servers = servers.clone();
+        let tx = tx.clone();
+        tasks.spawn(async move {
+            let pending = batch.into_iter().map(|m| (m, false)).collect();
+            check_provider_pipeline(pool, servers, 0, pending, tx).await;
+        });
+    }
+    drop(tx);
+
+    let mut c = CheckCounts::default();
+    let result = tokio::time::timeout(deadline, async {
+        let mut received = 0usize;
+        while let Some(r) = rx.recv().await {
+            received += 1;
+            match r {
+                Some(true) => c.present += 1,
+                Some(false) => {
+                    c.missing += 1;
+                    c.early_stopped = received < total;
+                    break;
+                }
+                None => c.errors += 1,
+            }
+            if received == total {
+                break;
+            }
+        }
+    })
+    .await;
+    if result.is_err() {
+        c.timed_out = true;
+    }
+    // Unfinished pipelines drop their connections, so no connection returns to
+    // the pool with unread responses.
+    tasks.abort_all();
+    if c.missing == 0 {
+        c.errors = total - c.present;
+    }
+    c
 }
 
 /// POST /nzb/check — probe a small sample of segments via NNTP STAT across all
@@ -552,7 +680,7 @@ pub async fn nzb_check(
 
     let mut nzb_xml = String::new();
     let mut servers: Vec<NntpServerCfg> = Vec::new();
-    let mut sample_limit: usize = 3;
+    let mut sample_limit: usize = default_check_samples();
     let mut timeout_ms: u64 = 4000;
 
     if let Some(ref v) = parsed_body {
@@ -648,43 +776,17 @@ pub async fn nzb_check(
         }
     };
 
+    let started = Instant::now();
     let deadline = Duration::from_millis(timeout_ms.clamp(500, 15_000));
-    let servers = Arc::new(servers);
-    let mut handles = Vec::with_capacity(mids.len());
-    for mid in mids {
-        let pool = app.nzb.pool.clone();
-        let srvs = servers.clone();
-        handles.push(tokio::spawn(async move {
-            let mut saw_missing = false;
-            let mut saw_error = false;
-            for srv in srvs.iter() {
-                match pool.stat_article(srv, &mid).await {
-                    Ok(true) => return Some(true),
-                    Ok(false) => saw_missing = true,
-                    Err(_) => saw_error = true,
-                }
-            }
-            if saw_missing && !saw_error {
-                Some(false)
-            } else {
-                None
-            }
-        }));
-    }
-
-    let mut present = 0usize;
-    let mut missing = 0usize;
-    let mut errors = 0usize;
-    let _ = tokio::time::timeout(deadline, async {
-        for h in handles {
-            match h.await {
-                Ok(Some(true)) => present += 1,
-                Ok(Some(false)) => missing += 1,
-                _ => errors += 1,
-            }
-        }
-    })
-    .await;
+    let requested = mids.len();
+    let providers = servers.len();
+    let CheckCounts {
+        present,
+        missing,
+        errors,
+        early_stopped,
+        timed_out,
+    } = check_articles(app.nzb.pool.clone(), Arc::new(servers), mids, deadline).await;
 
     let checked = present + missing;
     let available = missing == 0 && present > 0;
@@ -700,10 +802,14 @@ pub async fn nzb_check(
         "available": available,
         "reason": reason,
         "checked": checked,
+        "requested": requested,
         "present": present,
         "missing": missing,
         "errors": errors,
-        "providers": servers.len(),
+        "earlyStopped": early_stopped,
+        "timedOut": timed_out,
+        "elapsedMs": started.elapsed().as_millis() as u64,
+        "providers": providers,
     }))
     .into_response()
 }
@@ -725,12 +831,14 @@ pub async fn nzb_stream(
     } else {
         None
     };
+    let playback_start = (method == Method::GET).then(|| prewarm::PlaybackStart::new(&app.0.nzb));
     let mut response = diag::DIAG
         .scope(
             std::sync::Mutex::new(diag::Diag::default()),
             diag::run(nzb_stream_inner(app, key_opt, q, method, headers)),
         )
         .await;
+    drop(playback_start);
     if let Some(session) = session {
         response.extensions_mut().insert(session);
     }

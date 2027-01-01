@@ -144,6 +144,14 @@ impl NntpPool {
             .clone()
     }
 
+    /// Prewarming only starts when at least half of the connection pool is free.
+    pub(super) async fn has_spare_capacity(&self, srv: &NntpServerCfg) -> bool {
+        let sp = self.server_pool(srv).await;
+        let total = srv.max_conns.clamp(1, 32);
+        let free = sp.sem.available_permits();
+        free > 0 && free * 2 >= total
+    }
+
     async fn pop_idle(sp: &ServerPool) -> Option<PooledConn> {
         let mut q = sp.idle.lock().await;
         while let Some(conn) = q.pop_front() {
@@ -228,6 +236,55 @@ impl NntpPool {
                 Err(msg)
             }
             Err(BodyErr::Broken(msg)) => Err(msg),
+        }
+    }
+
+    /// Send several STAT commands together over one pooled connection.
+    /// Responses arrive in command order (RFC 3977 pipelining).
+    pub(super) async fn stat_pipeline<F>(&self, srv: &NntpServerCfg, ids: &[String], report: &mut F)
+    where
+        F: FnMut(usize, Result<bool, String>) + Send,
+    {
+        if ids.is_empty() {
+            return;
+        }
+        let sp = self.server_pool(srv).await;
+        let Ok(_permit) = sp.sem.acquire().await else {
+            for i in 0..ids.len() {
+                report(i, Err("nntp pool closed".into()));
+            }
+            return;
+        };
+        let mut done = 0usize;
+        if let Some(mut conn) = Self::pop_idle(&sp).await {
+            if send_stat_pipeline(&mut conn.reader, ids, &mut done, report)
+                .await
+                .is_none()
+            {
+                Self::push_idle(&sp, conn, srv.max_conns).await;
+                return;
+            }
+            // Retry unanswered commands on a fresh connection.
+        }
+        let mut conn = match open_conn(srv).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.stats.connection_errors.fetch_add(1, Relaxed);
+                sp.stats.connection_errors.fetch_add(1, Relaxed);
+                for i in done..ids.len() {
+                    report(i, Err(e.clone()));
+                }
+                return;
+            }
+        };
+        conn.tracker = Some(ConnTracker::new(self.stats.clone(), Some(sp.stats.clone())));
+        match send_stat_pipeline(&mut conn.reader, ids, &mut done, report).await {
+            None => Self::push_idle(&sp, conn, srv.max_conns).await,
+            Some(e) => {
+                for j in done..ids.len() {
+                    report(j, Err(e.clone()));
+                }
+            }
         }
     }
 
@@ -393,6 +450,54 @@ async fn send_stat(
     } else {
         Err(format!("nntp unexpected stat reply ({})", line.trim()))
     }
+}
+
+async fn send_stat_pipeline<F>(
+    reader: &mut BufReader<Box<dyn AsyncRw>>,
+    ids: &[String],
+    done: &mut usize,
+    report: &mut F,
+) -> Option<String>
+where
+    F: FnMut(usize, Result<bool, String>) + Send,
+{
+    let start = *done;
+    let mut cmd = String::new();
+    for id in &ids[start..] {
+        if id.contains(['\r', '\n']) {
+            return Some("invalid nntp message id".into());
+        }
+        cmd.push_str("STAT ");
+        if id.starts_with('<') {
+            cmd.push_str(id);
+        } else {
+            cmd.push('<');
+            cmd.push_str(id);
+            cmd.push('>');
+        }
+        cmd.push_str("\r\n");
+    }
+    if let Err(e) = write_all_timeout(reader, cmd.as_bytes()).await {
+        return Some(e);
+    }
+    let mut line = String::new();
+    for i in start..ids.len() {
+        match read_line_timeout(reader, &mut line).await {
+            Ok(0) => return Some("nntp connection closed".into()),
+            Ok(_) => {
+                if line.starts_with("223") {
+                    report(i, Ok(true));
+                } else if line.starts_with("430") {
+                    report(i, Ok(false));
+                } else {
+                    return Some(format!("nntp unexpected stat reply ({})", line.trim()));
+                }
+                *done = i + 1;
+            }
+            Err(e) => return Some(e),
+        }
+    }
+    None
 }
 
 async fn send_body(

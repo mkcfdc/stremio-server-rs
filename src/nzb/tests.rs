@@ -718,3 +718,336 @@ async fn nzb_check_endpoint_uses_backup_provider_and_detects_dead_or_sample() {
 
     let _ = tokio::fs::remove_dir_all(&tmp).await;
 }
+
+fn dense_files(name: &str, count: usize) -> Vec<NzbFile> {
+    vec![NzbFile {
+        name: format!("{}.mkv", name),
+        segments: (0..count)
+            .map(|i| NzbSegment {
+                number: (i + 1) as u32,
+                bytes: 1000,
+                message_id: format!("{}-{}@test", name, i),
+            })
+            .collect(),
+        estimated_size: 1000 * count as u64,
+    }]
+}
+
+#[test]
+fn dense_sampling_is_even_and_includes_both_ends_of_videos_and_rars() {
+    let files = dense_files("video", 96);
+    let ids = pick_sample_message_ids(&files, 20).unwrap();
+    assert_eq!(ids.len(), 20);
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(id, &format!("video-{}@test", i * 5));
+    }
+    let three = pick_sample_message_ids(&files, 3).unwrap();
+    assert_eq!(
+        three,
+        vec!["video-0@test", "video-47@test", "video-95@test"]
+    );
+
+    let mut rars = dense_files("b", 10);
+    rars[0].name = "movie.part02.rar".into();
+    let mut first = dense_files("a", 10);
+    first[0].name = "movie.part01.rar".into();
+    rars.extend(first);
+    let ids = pick_sample_message_ids(&rars, 100).unwrap();
+    assert_eq!(ids.len(), 20);
+    assert_eq!(ids.first().unwrap(), "a-0@test");
+    assert_eq!(ids.last().unwrap(), "b-9@test");
+}
+
+fn dense_xml(name: &str, count: usize) -> String {
+    let mut s = format!(
+        "<nzb><file subject='Test \"{}.mkv\" yEnc (1/{})'><segments>",
+        name, count
+    );
+    for i in 0..count {
+        s.push_str(&format!(
+            "<segment bytes=\"1000\" number=\"{}\">{}-{}@test</segment>",
+            i + 1,
+            name,
+            i
+        ));
+    }
+    s.push_str("</segments></file></nzb>");
+    s
+}
+
+async fn dense_config(tmp: &std::path::Path, ports: &[u16]) {
+    let v: Vec<Value> = ports
+        .iter()
+        .map(|p| {
+            json!({"host":"127.0.0.1","port":p,"user":"u","pass":"p","tls":false,"connections":8})
+        })
+        .collect();
+    tokio::fs::write(
+        tmp.join("nntp_servers.json"),
+        serde_json::to_string(&v).unwrap(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stat_commands_are_pipelined_on_one_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut r = BufReader::new(sock);
+                r.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+                let mut lines = Vec::new();
+                // Reply only after all three commands arrived.
+                for _ in 0..3 {
+                    let mut l = String::new();
+                    if r.read_line(&mut l).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    lines.push(l);
+                }
+                for l in lines {
+                    let reply: &[u8] = if l.contains("missing") {
+                        b"430 missing\r\n"
+                    } else {
+                        b"223 0 <x> exists\r\n"
+                    };
+                    r.get_mut().write_all(reply).await.unwrap();
+                }
+            });
+        }
+    });
+    let srv = NntpServerCfg {
+        host: "127.0.0.1".into(),
+        port,
+        user: String::new(),
+        pass: String::new(),
+        tls: false,
+        max_conns: 2,
+    };
+    let pool = NntpPool::new();
+    let ids = vec![
+        "a@x".to_string(),
+        "missing@x".to_string(),
+        "c@x".to_string(),
+    ];
+    let mut got = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        pool.stat_pipeline(&srv, &ids, &mut |i, r| got.push((i, r.unwrap()))),
+    )
+    .await
+    .expect("server must receive all STAT commands before replying");
+    assert_eq!(got, vec![(0, true), (1, false), (2, true)]);
+}
+
+#[tokio::test]
+async fn dense_check_stops_early_only_after_all_providers() {
+    let files = dense_files("early", 40);
+    let ids = pick_sample_message_ids(&files, 20).unwrap();
+
+    // Primary lacks the first article; backup has everything.
+    let mut primary = HashMap::new();
+    let mut backup = HashMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        let body = encode_yenc_part("early.mkv", b"data");
+        if i != 0 {
+            primary.insert(id.clone(), body.clone());
+        }
+        backup.insert(id.clone(), body);
+    }
+    let (p1, c1, l1) = spawn_mock_nntp(primary).await;
+    let (p2, _, l2) = spawn_mock_nntp(backup).await;
+    let (base, _app, tmp) = crate::tests::spawn_test_server_with(|_| {}).await;
+    dense_config(&tmp, &[p1, p2]).await;
+    let http = reqwest::Client::new();
+    let xml = dense_xml("early", 40);
+    let r: Value = http
+        .post(format!("{}/nzb/check", base))
+        .json(&json!({"nzb":xml}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["available"], true);
+    assert_eq!(r["requested"], 20);
+    assert_eq!(r["present"], 20);
+    assert!(c1.load(Ordering::SeqCst) <= 2);
+    assert_eq!(l1.lock().await.len(), 20);
+    assert_eq!(*l2.lock().await, vec![format!("STAT:{}", ids[0])]);
+
+    // A listener that reports the first article missing and never answers others.
+    async fn hanging() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut r = BufReader::new(sock);
+                    let _ = r.get_mut().write_all(b"200 ready\r\n").await;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if line.starts_with("AUTHINFO USER ") {
+                            let _ = r.get_mut().write_all(b"381 PASS required\r\n").await;
+                        } else if line.starts_with("AUTHINFO PASS ") {
+                            let _ = r.get_mut().write_all(b"281 OK\r\n").await;
+                        } else if line.contains("<early-0@test>") {
+                            let _ = r.get_mut().write_all(b"430 missing\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+    let h1 = hanging().await;
+    let h2 = hanging().await;
+    dense_config(&tmp, &[h1, h2]).await;
+    let r: Value = http
+        .post(format!("{}/nzb/check", base))
+        .json(&json!({"nzb":xml,"timeoutMs":3000}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["available"], false, "{}", r);
+    assert_eq!(r["reason"], "missing-article");
+    assert_eq!(r["earlyStopped"], true);
+    assert_eq!(r["timedOut"], false);
+
+    // If the backup provider fails to answer, absence is not confirmed.
+    let empty = spawn_mock_nntp(HashMap::new()).await.0;
+    let dead = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    dense_config(&tmp, &[empty, dead]).await;
+    let r: Value = http
+        .post(format!("{}/nzb/check", base))
+        .json(&json!({"nzb":xml,"sample":3}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["requested"], 3);
+    assert_eq!(r["missing"], 0);
+    assert_eq!(r["available"], false);
+    let _ = tokio::fs::remove_dir_all(&tmp).await;
+}
+
+#[tokio::test]
+async fn prewarm_stores_playback_segments_on_disk_and_skips_warm_or_active() {
+    let mut arts = HashMap::new();
+    for i in 0..10 {
+        let data = vec![b'a' + i as u8; 1000];
+        arts.insert(
+            format!("warm-{}@test", i),
+            encode_yenc_multipart("warm.mkv", i + 1, 10, 10_000, i * 1000, &data),
+        );
+    }
+    let (port, _, log) = spawn_mock_nntp(arts).await;
+    let (base, app, tmp) = crate::tests::spawn_test_server_with(|_| {}).await;
+    dense_config(&tmp, &[port]).await;
+    let http = reqwest::Client::new();
+    let xml = dense_xml("warm", 10);
+
+    // An NZB stream that is still starting counts as active playback.
+    let starting = prewarm::PlaybackStart::new(&app.nzb);
+    let skipped: Value = http
+        .post(format!("{}/nzb/prewarm", base))
+        .json(&json!({"nzb":xml,"bytes":3000}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(skipped["status"], "skipped-active");
+    assert!(log.lock().await.is_empty());
+    drop(starting);
+    prewarm::clear_cooldown_for_test(&app.nzb);
+
+    let warm: Value = http
+        .post(format!("{}/nzb/prewarm", base))
+        .json(&json!({"nzb":xml,"bytes":3000}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(warm["status"], "warmed", "{}", warm);
+    assert_eq!(warm["fetchedSegments"], 3);
+    let files: Vec<_> = std::fs::read_dir(tmp.join("nzb_segments"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(files.len(), 3);
+    assert_eq!(
+        *log.lock().await,
+        vec!["warm-0@test", "warm-1@test", "warm-2@test"]
+    );
+
+    let again: Value = http
+        .post(format!("{}/nzb/prewarm", base))
+        .json(&json!({"nzb":xml,"bytes":3000}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["status"], "already-warm");
+
+    // Recreate the index as after a restart; the disk still holds the same keys.
+    let restored = SegmentCache::with_limits(0, 512 * 1024 * 1024, None);
+    restored.init_disk_cache(&tmp).await;
+    assert_eq!(
+        restored.get("warm-0@test", Some(&tmp)).await.unwrap().data,
+        Bytes::from(vec![b'a'; 1000])
+    );
+
+    let created: Value = http
+        .post(format!("{}/nzb/create", base))
+        .json(&json!({"nzb":xml}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = created["key"].as_str().unwrap();
+    let body = http
+        .get(format!("{}/nzb/stream?key={}&fileIdx=0", base, key))
+        .header("Range", "bytes=0-2999")
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(body.len(), 3000);
+    assert_eq!(body[0], b'a');
+    assert_eq!(body[2999], b'c');
+    let log = log.lock().await.clone();
+    for i in 0..3 {
+        assert_eq!(
+            log.iter()
+                .filter(|m| **m == format!("warm-{}@test", i))
+                .count(),
+            1
+        );
+    }
+    let _ = tokio::fs::remove_dir_all(&tmp).await;
+}

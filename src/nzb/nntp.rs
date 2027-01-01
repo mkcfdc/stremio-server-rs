@@ -1140,11 +1140,16 @@ pub(super) async fn fetch_segment_with_opts(
                     {
                         Ok(raw) => {
                             let seg = match decode_yenc_part(&raw) {
-                                Ok(part) => CachedSegment {
-                                    data: Bytes::from(part.data),
-                                    file_size: part.file_size,
-                                    offset: part.offset,
-                                },
+                                Ok(part) => {
+                                    if let Some(name) = part.name.as_deref() {
+                                        super::volumes::remember_yenc_name(&mid, name);
+                                    }
+                                    CachedSegment {
+                                        data: Bytes::from(part.data),
+                                        file_size: part.file_size,
+                                        offset: part.offset,
+                                    }
+                                }
                                 Err(e) if e == "not yEnc payload" => {
                                     crate::util::log_warn(
                                         "NZB: NNTP 222 returned a non-yEnc article; using raw payload",

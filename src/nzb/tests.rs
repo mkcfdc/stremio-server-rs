@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-fn encode_yenc_part(name: &str, data: &[u8]) -> Vec<u8> {
+pub(super) fn encode_yenc_part(name: &str, data: &[u8]) -> Vec<u8> {
     let mut out = format!("=ybegin line=128 size={} name={}\r\n", data.len(), name).into_bytes();
     for &b in data {
         let enc = b.wrapping_add(42);
@@ -55,7 +55,7 @@ fn encode_yenc_multipart(
     out
 }
 
-async fn spawn_mock_nntp(
+pub(super) async fn spawn_mock_nntp(
     articles: HashMap<String, Vec<u8>>,
 ) -> (u16, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -898,8 +898,14 @@ async fn dense_check_stops_early_only_after_all_providers() {
     assert_eq!(r["requested"], 20);
     assert_eq!(r["present"], 20);
     assert!(c1.load(Ordering::SeqCst) <= 4);
-    assert_eq!(l1.lock().await.len(), 20);
-    assert_eq!(*l2.lock().await, vec![format!("STAT:{}", ids[0])]);
+    // 20 STATs plus one BODY for the additive archive classification.
+    let l1v = l1.lock().await.clone();
+    assert_eq!(l1v.iter().filter(|c| c.starts_with("STAT:")).count(), 20);
+    assert!(l1v.iter().filter(|c| !c.starts_with("STAT:")).count() <= 1);
+    let l2v = l2.lock().await.clone();
+    assert!(l2v.contains(&format!("STAT:{}", ids[0])));
+    assert!(l2v.iter().all(|c| c.starts_with("STAT:") || c == &ids[0]));
+    assert!(l2v.len() <= 2);
 
     // A listener that reports the first article missing and never answers others.
     async fn hanging() -> u16 {

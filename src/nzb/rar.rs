@@ -10,6 +10,7 @@ use super::stream::{
 use super::{NntpServerCfg, NzbFile};
 use crate::Shared;
 use axum::body::{Body, Bytes};
+use futures_util::future::FutureExt;
 use futures_util::stream;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -22,19 +23,22 @@ const HEADER_PROBE_BYTES: usize = 64 * 1024;
 const NEXT_VOL_PREFETCH_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RarFormat {
+pub(super) enum RarFormat {
     Rar4,
     Rar5,
 }
 
 #[derive(Clone, Debug)]
-struct RarFileEntry {
-    name: String,
-    data_offset: u64,
-    pack_size: u64,
-    unp_size: u64,
-    stored: bool,
-    encrypted: bool,
+pub(super) struct RarFileEntry {
+    pub(super) name: String,
+    pub(super) data_offset: u64,
+    pub(super) pack_size: u64,
+    pub(super) unp_size: u64,
+    pub(super) stored: bool,
+    pub(super) encrypted: bool,
+    #[allow(dead_code)]
+    pub(super) split_before: bool,
+    pub(super) split_after: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -51,19 +55,29 @@ pub struct RarArchive {
     volumes: Vec<NzbFile>,
     slices: RwLock<Vec<Option<VolumeSlice>>>,
     vol1_pack: RwLock<Option<u64>>,
+    /// Header facts per volume, filled as volumes are read.
+    infos: RwLock<Vec<Option<VolumeInfo>>>,
+    /// Full-set completeness check, run once before data past volume 0 is served.
+    verified: tokio::sync::Mutex<Option<Result<(), String>>>,
+    /// Set names/order came from headers rather than file names.
+    pub obfuscated: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug)]
 pub enum RarProbeError {
     NotRar(String),
     Unsupported(String),
+    /// The volume set is missing volumes or out of order.
+    Incomplete(String),
     Io(String),
 }
 
 impl std::fmt::Display for RarProbeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotRar(s) | Self::Unsupported(s) | Self::Io(s) => write!(f, "{}", s),
+            Self::NotRar(s) | Self::Unsupported(s) | Self::Incomplete(s) | Self::Io(s) => {
+                write!(f, "{}", s)
+            }
         }
     }
 }
@@ -152,6 +166,8 @@ fn parse_rar4_headers(buf: &[u8]) -> Result<Vec<RarFileEntry>, RarProbeError> {
                     unp_size,
                     stored: method == 0x30,
                     encrypted: (head_flags & 0x0004) != 0,
+                    split_before: (head_flags & 0x0001) != 0,
+                    split_after: (head_flags & 0x0002) != 0,
                 });
             }
             let next = (pos as u64)
@@ -276,6 +292,8 @@ fn parse_rar5_headers(buf: &[u8]) -> Result<Vec<RarFileEntry>, RarProbeError> {
                     unp_size,
                     stored: method == 0,
                     encrypted,
+                    split_before: (head_flags & 0x08) != 0,
+                    split_after: (head_flags & 0x10) != 0,
                 });
             }
         }
@@ -288,11 +306,119 @@ fn parse_rar5_headers(buf: &[u8]) -> Result<Vec<RarFileEntry>, RarProbeError> {
     Ok(entries)
 }
 
-fn parse_volume_entries(buf: &[u8]) -> Result<(RarFormat, Vec<RarFileEntry>), RarProbeError> {
+/// Archive-level facts read from one volume's leading headers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct VolumeInfo {
+    /// 0-based volume number from the RAR5 main header (None for the first volume).
+    pub number: Option<u64>,
+    /// True when the header marks this as the first volume of a set.
+    pub first: bool,
+    /// True when the archive is marked solid.
+    pub solid: bool,
+    /// True when the main header marks the archive as a volume.
+    pub is_volume: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct VolumeHeaders {
+    pub format: RarFormat,
+    pub entries: Vec<RarFileEntry>,
+    pub info: VolumeInfo,
+}
+
+fn rar4_volume_info(buf: &[u8]) -> VolumeInfo {
+    let mut info = VolumeInfo {
+        first: true,
+        ..Default::default()
+    };
+    let mut pos = 7usize;
+    while pos + 7 <= buf.len() {
+        let head_type = buf[pos + 2];
+        let head_flags = read_u16_le(buf, pos + 3).unwrap_or(0);
+        let head_size = read_u16_le(buf, pos + 5).unwrap_or(0) as usize;
+        if head_size < 7 {
+            break;
+        }
+        if head_type == 0x73 {
+            info.is_volume = head_flags & 0x0001 != 0;
+            info.solid = head_flags & 0x0008 != 0;
+            // RAR4 stores no volume number; only the first-volume flag (0x0100).
+            info.first = !info.is_volume || head_flags & 0x0100 != 0;
+            return info;
+        }
+        let add_size = if head_flags & 0x8000 != 0 {
+            read_u32_le(buf, pos + 7).unwrap_or(0) as u64
+        } else {
+            0
+        };
+        pos = (pos as u64 + head_size as u64 + add_size) as usize;
+    }
+    info
+}
+
+fn rar5_volume_info(buf: &[u8]) -> VolumeInfo {
+    let mut info = VolumeInfo {
+        first: true,
+        ..Default::default()
+    };
+    let mut pos = 8usize;
+    while pos + 6 <= buf.len() {
+        let mut p = pos + 4;
+        let Some(head_size) = read_vint(buf, &mut p) else {
+            break;
+        };
+        let header_end = p.saturating_add(head_size as usize);
+        if header_end > buf.len() {
+            break;
+        }
+        let Some(head_type) = read_vint(buf, &mut p) else {
+            break;
+        };
+        let Some(head_flags) = read_vint(buf, &mut p) else {
+            break;
+        };
+        if head_flags & 0x01 != 0 {
+            let _ = read_vint(buf, &mut p);
+        }
+        let data_size = if head_flags & 0x02 != 0 {
+            read_vint(buf, &mut p).unwrap_or(0)
+        } else {
+            0
+        };
+        if head_type == 1 {
+            let archive_flags = read_vint(buf, &mut p).unwrap_or(0);
+            info.is_volume = archive_flags & 0x0001 != 0;
+            info.solid = archive_flags & 0x0004 != 0;
+            if archive_flags & 0x0002 != 0 {
+                info.number = read_vint(buf, &mut p);
+                info.first = info.number == Some(0);
+            } else {
+                info.number = None;
+                info.first = true;
+            }
+            return info;
+        }
+        if head_type == 4 || head_type == 5 {
+            break;
+        }
+        pos = (header_end as u64).saturating_add(data_size) as usize;
+    }
+    info
+}
+
+pub(super) fn parse_volume(buf: &[u8]) -> Result<VolumeHeaders, RarProbeError> {
     if buf.len() >= RAR5_SIG.len() && &buf[..8] == RAR5_SIG {
-        Ok((RarFormat::Rar5, parse_rar5_headers(buf)?))
+        Ok(VolumeHeaders {
+            format: RarFormat::Rar5,
+            entries: parse_rar5_headers(buf)?,
+            info: rar5_volume_info(buf),
+        })
     } else if buf.len() >= RAR4_SIG.len() && &buf[..7] == RAR4_SIG {
-        Ok((RarFormat::Rar4, parse_rar4_headers(buf)?))
+        Ok(VolumeHeaders {
+            format: RarFormat::Rar4,
+            entries: parse_rar4_headers(buf)?,
+            info: rar4_volume_info(buf),
+        })
     } else {
         Err(RarProbeError::NotRar("not a RAR4 or RAR5 volume".into()))
     }
@@ -337,9 +463,60 @@ pub(super) async fn probe_rar_archive(
     )
     .await
     .map_err(RarProbeError::Io)?;
-    let (format, entries) = parse_volume_entries(&hdr_bytes)?;
-    let target = pick_target_entry(&entries)
-        .ok_or_else(|| RarProbeError::NotRar("no file entries found in RAR volume 0".into()))?;
+    let VolumeHeaders {
+        format,
+        entries,
+        info,
+    } = parse_volume(hdr_bytes_ref(&hdr_bytes))?;
+    if volumes.len() > 1 && !info.first {
+        return Err(RarProbeError::Incomplete(
+            "incomplete RAR set: the first volume is missing or the volumes are out of order"
+                .into(),
+        ));
+    }
+    // The first volume may hold only a sample or metadata; look ahead for the
+    // main file in that case.
+    let mut lookahead: Vec<RarFileEntry> = entries.clone();
+    let mut found_video = lookahead
+        .iter()
+        .any(|e| is_video(&e.name) && !has_sample_token(&e.name));
+    let mut vi = 1;
+    while !found_video && vi < volumes.len() && vi < 8 {
+        let Ok(meta) = probe_file(app, servers, &volumes[vi], affinity).await else {
+            break;
+        };
+        let Ok(hdr) = read_bytes_at(
+            app,
+            servers,
+            &volumes[vi],
+            &meta,
+            0,
+            HEADER_PROBE_BYTES,
+            affinity,
+        )
+        .await
+        else {
+            break;
+        };
+        if let Ok(p) = parse_volume(&hdr) {
+            for e in p.entries {
+                if is_video(&e.name) && !has_sample_token(&e.name) {
+                    found_video = true;
+                }
+                if !lookahead
+                    .iter()
+                    .any(|x| x.name.eq_ignore_ascii_case(&e.name))
+                {
+                    lookahead.push(e);
+                }
+            }
+        }
+        vi += 1;
+    }
+    let target = pick_target_entry(&lookahead)
+        .ok_or_else(|| RarProbeError::NotRar("no file entries found in RAR volume 0".into()))?
+        .clone();
+    let target = &target;
     if target.encrypted {
         return Err(RarProbeError::Unsupported(
             "encrypted RAR archive cannot be streamed on demand".into(),
@@ -352,12 +529,34 @@ pub(super) async fn probe_rar_archive(
         ));
     }
 
+    // A single listed volume that holds only part of the file means the other
+    // volumes are missing (or were not recognised).
+    if volumes.len() == 1 && target.split_after {
+        return Err(RarProbeError::Incomplete(
+            "incomplete RAR set: the file continues in volumes that are missing".into(),
+        ));
+    }
+
     let mut slices = vec![None; volumes.len()];
-    slices[0] = Some(VolumeSlice {
-        meta: meta0,
-        data_offset: target.data_offset,
-        pack_size: target.pack_size,
-    });
+    if let Some(e0) = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(&target.name))
+    {
+        slices[0] = Some(VolumeSlice {
+            meta: meta0,
+            data_offset: e0.data_offset,
+            pack_size: e0.pack_size,
+        });
+    } else {
+        // The selected file starts in a later volume; volume 0 holds none of it.
+        slices[0] = Some(VolumeSlice {
+            meta: meta0,
+            data_offset: 0,
+            pack_size: 0,
+        });
+    }
+    let mut infos = vec![None; volumes.len()];
+    infos[0] = Some(info);
 
     Ok(Arc::new(RarArchive {
         inner_name: target.name.clone(),
@@ -366,7 +565,14 @@ pub(super) async fn probe_rar_archive(
         volumes,
         slices: RwLock::new(slices),
         vol1_pack: RwLock::new(None),
+        infos: RwLock::new(infos),
+        verified: tokio::sync::Mutex::new(None),
+        obfuscated: std::sync::atomic::AtomicBool::new(false),
     }))
+}
+
+fn hdr_bytes_ref(b: &[u8]) -> &[u8] {
+    b
 }
 
 impl RarArchive {
@@ -403,16 +609,51 @@ impl RarArchive {
             affinity,
         )
         .await?;
-        let entries = match self.format {
-            RarFormat::Rar4 => parse_rar4_headers(&hdr),
-            RarFormat::Rar5 => parse_rar5_headers(&hdr),
+        let parsed = parse_volume(&hdr).map_err(|e| e.to_string())?;
+        if parsed.format != self.format {
+            return Err(format!("RAR volume {} has a different RAR format", vol_idx));
         }
-        .map_err(|e| e.to_string())?;
-        let entry = entries
+        if let Some(slot) = self.infos.write().await.get_mut(vol_idx) {
+            *slot = Some(parsed.info);
+        }
+        let entries = parsed.entries;
+        // Volumes before the selected file starts hold none of it.
+        if !entries.is_empty()
+            && !entries
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case(&self.inner_name))
+            && self
+                .slices
+                .read()
+                .await
+                .iter()
+                .take(vol_idx)
+                .all(|s| s.as_ref().is_none_or(|s| s.pack_size == 0))
+        {
+            let slice = VolumeSlice {
+                meta,
+                data_offset: 0,
+                pack_size: 0,
+            };
+            if let Some(slot) = self.slices.write().await.get_mut(vol_idx) {
+                *slot = Some(slice.clone());
+            }
+            return Ok(slice);
+        }
+        // Strict match: a later volume must carry the same inner file. Falling
+        // back to the first entry could serve a different file's bytes.
+        let entry = match entries
             .iter()
             .find(|e| e.name.eq_ignore_ascii_case(&self.inner_name))
-            .or_else(|| entries.first())
-            .ok_or_else(|| format!("no file entry in RAR volume {}", vol_idx))?;
+        {
+            Some(e) => e,
+            None => {
+                return Err(format!(
+                    "RAR volume {} does not contain the selected file",
+                    vol_idx
+                ))
+            }
+        };
         if entry.encrypted || !entry.stored {
             return Err(format!("RAR volume {} is compressed or encrypted", vol_idx));
         }
@@ -430,6 +671,156 @@ impl RarArchive {
         Ok(slice)
     }
 
+    /// Read one volume's header and return the slice of the selected file in it.
+    async fn read_volume_header(
+        &self,
+        app: &Shared,
+        servers: &[NntpServerCfg],
+        vol_idx: usize,
+        affinity: Option<&Arc<AtomicUsize>>,
+    ) -> Result<(VolumeSlice, VolumeHeaders), String> {
+        let file = self
+            .volumes
+            .get(vol_idx)
+            .ok_or_else(|| format!("RAR volume {} out of range", vol_idx))?;
+        let meta =
+            probe_file_with_priority(app, servers, file, Priority::Readahead(2), affinity).await?;
+        let hdr = read_bytes_at_with_priority(
+            app,
+            servers,
+            file,
+            &meta,
+            0,
+            HEADER_PROBE_BYTES,
+            Priority::Readahead(2),
+            affinity,
+        )
+        .await?;
+        let parsed = parse_volume(&hdr).map_err(|e| e.to_string())?;
+        if !parsed.entries.is_empty()
+            && !parsed
+                .entries
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case(&self.inner_name))
+            && self
+                .slices
+                .read()
+                .await
+                .iter()
+                .take(vol_idx)
+                .all(|s| s.as_ref().is_none_or(|s| s.pack_size == 0))
+        {
+            return Ok((
+                VolumeSlice {
+                    meta,
+                    data_offset: 0,
+                    pack_size: 0,
+                },
+                parsed,
+            ));
+        }
+        let entry = parsed
+            .entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(&self.inner_name))
+            .ok_or_else(|| format!("RAR volume {} does not contain the selected file", vol_idx))?;
+        Ok((
+            VolumeSlice {
+                meta,
+                data_offset: entry.data_offset,
+                pack_size: entry.pack_size,
+            },
+            parsed,
+        ))
+    }
+
+    /// Check that the volume list is complete and in order: volume numbers (RAR5
+    /// headers) are contiguous, and the packed parts of the selected file add up
+    /// to its unpacked size. Runs once per archive, before any byte past the
+    /// first volume is served, so the first byte of playback is not delayed.
+    async fn ensure_verified(
+        &self,
+        app: &Shared,
+        servers: &[NntpServerCfg],
+        affinity: Option<&Arc<AtomicUsize>>,
+    ) -> Result<(), String> {
+        let mut guard = self.verified.lock().await;
+        if let Some(done) = guard.as_ref() {
+            return done.clone();
+        }
+        let result = self.verify_set(app, servers, affinity).await;
+        *guard = Some(result.clone());
+        result
+    }
+
+    async fn verify_set(
+        &self,
+        app: &Shared,
+        servers: &[NntpServerCfg],
+        affinity: Option<&Arc<AtomicUsize>>,
+    ) -> Result<(), String> {
+        let n = self.volumes.len();
+        if n <= 1 {
+            return Ok(());
+        }
+        let mut reads = Vec::new();
+        for i in 0..n {
+            let cached = self.slices.read().await.get(i).and_then(|s| s.clone());
+            let info = self.infos.read().await.get(i).and_then(|s| *s);
+            if let (Some(slice), Some(info)) = (cached, info) {
+                reads.push(async move { Ok::<_, String>((slice, info)) }.boxed());
+            } else {
+                reads.push(
+                    async move {
+                        let (slice, parsed) =
+                            self.read_volume_header(app, servers, i, affinity).await?;
+                        Ok((slice, parsed.info))
+                    }
+                    .boxed(),
+                );
+            }
+        }
+        let results = futures_util::future::join_all(reads).await;
+        let mut sum = 0u64;
+        for (i, r) in results.into_iter().enumerate() {
+            let (slice, info) = r.map_err(|e| format!("incomplete RAR set: {}", e))?;
+            if self.format == RarFormat::Rar5 {
+                let num = info.number.unwrap_or(0);
+                if num != i as u64 {
+                    return Err(format!(
+                        "incomplete RAR set: volume {} in playback order reports volume number {}",
+                        i + 1,
+                        num + 1
+                    ));
+                }
+            } else if i == 0 && !info.first {
+                return Err("incomplete RAR set: the first volume is missing".into());
+            } else if i > 0 && info.first {
+                return Err(format!(
+                    "incomplete RAR set: volume {} is marked as a first volume",
+                    i + 1
+                ));
+            }
+            if let Some(slot) = self.slices.write().await.get_mut(i) {
+                if slot.is_none() {
+                    *slot = Some(slice.clone());
+                }
+            }
+            if let Some(slot) = self.infos.write().await.get_mut(i) {
+                *slot = Some(info);
+            }
+            sum = sum.saturating_add(slice.pack_size);
+        }
+        // Stored data is not padded, so the parts must add up exactly.
+        if sum != self.total_size {
+            return Err(format!(
+                "incomplete RAR set: volumes hold {} bytes of the file but it is {} bytes (missing volume?)",
+                sum, self.total_size
+            ));
+        }
+        Ok(())
+    }
+
     /// Map a logical offset inside the inner video file to `(vol_idx, offset_in_vol_payload, slice)`.
     async fn locate(
         &self,
@@ -444,6 +835,7 @@ impl RarArchive {
         if offset < s0.pack_size || self.volumes.len() == 1 {
             return Ok((0, offset, s0));
         }
+        self.ensure_verified(app, servers, affinity).await?;
         let cached_v1 = *self.vol1_pack.read().await;
         let v1_pack = if let Some(p) = cached_v1 {
             p
@@ -474,6 +866,27 @@ impl RarArchive {
             acc = acc.saturating_add(s.pack_size);
         }
         Err(format!("offset {} past end of RAR volumes", offset))
+    }
+
+    /// Verify the set before responding when the request starts past the first
+    /// volume, so an incomplete set gets a clean 422 instead of a broken body.
+    pub(super) async fn preflight(
+        &self,
+        app: &Shared,
+        servers: &[NntpServerCfg],
+        start: u64,
+        affinity: Option<&Arc<AtomicUsize>>,
+    ) -> Result<(), String> {
+        if start == 0 || self.volumes.len() <= 1 {
+            return Ok(());
+        }
+        let s0 = self
+            .volume_slice(app, servers, 0, Priority::Demand, affinity)
+            .await?;
+        if start < s0.pack_size {
+            return Ok(());
+        }
+        self.ensure_verified(app, servers, affinity).await
     }
 
     pub(super) fn stream_range(
@@ -648,7 +1061,12 @@ pub(super) fn build_test_rar4_stored(
     out.extend_from_slice(RAR4_SIG);
     // Main archive header (0x73), 13 bytes
     let mflags: u16 = if split_after || split_before {
-        0x0001
+        // Volume flag; the first volume also carries 0x0100.
+        if split_before {
+            0x0001
+        } else {
+            0x0101
+        }
     } else {
         0
     };
@@ -732,4 +1150,16 @@ pub(super) fn build_test_rar5_stored(
     out.extend_from_slice(&fh);
     out.extend_from_slice(payload);
     out
+}
+
+/// True when a RAR5 volume starts with an archive encryption header.
+pub(super) fn rar5_headers_encrypted(buf: &[u8]) -> bool {
+    if buf.len() < 14 || !buf.starts_with(b"Rar!\x1a\x07\x01\x00") {
+        return false;
+    }
+    let mut p = 12usize;
+    let Some(_) = read_vint(buf, &mut p) else {
+        return false;
+    };
+    read_vint(buf, &mut p) == Some(4)
 }

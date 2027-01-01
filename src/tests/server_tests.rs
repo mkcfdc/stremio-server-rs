@@ -1236,7 +1236,9 @@ async fn nzb_missing_articles_are_classified_and_cached() {
             assert_eq!(r.headers()["x-nzb-error"], code);
         }
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // The 7z is now inspected for stored entries, which opens the provider
+    // connection(s) once; the repeat request is served from the cached failure.
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     let _ = std::fs::remove_dir_all(tmp);
 }
 

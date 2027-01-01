@@ -16,7 +16,7 @@ mod ftp;
 mod hls;
 mod lz;
 mod monitor;
-mod nzb;
+pub(crate) mod nzb;
 mod proxy;
 mod routes;
 mod samples;

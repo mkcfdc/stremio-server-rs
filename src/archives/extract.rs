@@ -16,6 +16,7 @@ pub(super) struct CompatSelect {
     file_idx: Option<usize>,
     patterns: Vec<regex::Regex>,
     has_filter: bool,
+    default_video: bool,
 }
 
 impl CompatSelect {
@@ -69,11 +70,22 @@ impl CompatSelect {
             file_idx: idx.map(|i| i as usize),
             patterns,
             has_filter: has_filter || default_video,
+            default_video,
         })
     }
 
     pub(super) fn pick(&self, entries: &[(String, u64)]) -> Option<usize> {
-        if self.has_filter {
+        if self.default_video {
+            // Largest non-sample video among the default media matches.
+            let matches = |n: &str| self.patterns.iter().any(|p| p.is_match(n));
+            let is_sample = |n: &str| crate::nzb::has_sample_token_pub(n);
+            // Same order as before (first media match), but skip sample clips
+            // when a non-sample match exists.
+            entries
+                .iter()
+                .position(|(n, _)| matches(n) && !is_sample(n))
+                .or_else(|| entries.iter().position(|(n, _)| matches(n)))
+        } else if self.has_filter {
             entries
                 .iter()
                 .position(|(n, _)| self.patterns.iter().any(|p| p.is_match(n)))
@@ -119,11 +131,12 @@ fn pick_entry(
             return Some(pos);
         }
     }
-    // Prefer largest media file, else largest file overall
+    // Prefer largest non-sample media file, else largest non-sample file
+    let sample = |n: &str| crate::nzb::has_sample_token_pub(n);
     if let Some((pos, _)) = entries
         .iter()
         .enumerate()
-        .filter(|(_, (n, _))| is_media_name(n))
+        .filter(|(_, (n, _))| is_media_name(n) && !sample(n))
         .max_by_key(|(_, (_, sz))| *sz)
     {
         return Some(pos);
@@ -131,7 +144,9 @@ fn pick_entry(
     entries
         .iter()
         .enumerate()
+        .filter(|(_, (n, _))| !sample(n))
         .max_by_key(|(_, (_, sz))| *sz)
+        .or_else(|| entries.iter().enumerate().max_by_key(|(_, (_, sz))| *sz))
         .map(|(i, _)| i)
 }
 

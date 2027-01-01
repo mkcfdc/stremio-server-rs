@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 /// - `.part01.rar`, `.part02.rar`, ... -> (0, part_num)
 /// - `.rar` (old-style first volume) -> (1, 0)
 /// - `.r00`, `.r01`, ... -> (1, num + 1)
+/// - `.s00` ... `.z99` (old-style rollover after `.r99`) -> (1, 1 + (letter - 'r') * 100 + num)
 pub(super) fn rar_volume_sort_key(name: &str) -> (u8, u64, String) {
     let lower = name.to_ascii_lowercase();
     static RE_PART: OnceLock<regex::Regex> = OnceLock::new();
@@ -24,14 +25,44 @@ pub(super) fn rar_volume_sort_key(name: &str) -> (u8, u64, String) {
         return (1, 0, lower);
     }
     if let Some(c) = RE_OLD_R
-        .get_or_init(|| regex::Regex::new(r"\.r(\d+)$").expect("re"))
+        .get_or_init(|| regex::Regex::new(r"\.([r-z])(\d{2})$").expect("re"))
         .captures(&lower)
     {
-        if let Ok(n) = c[1].parse::<u64>() {
-            return (1, n.saturating_add(1), lower);
+        if let (Some(letter), Ok(n)) = (c[1].chars().next(), c[2].parse::<u64>()) {
+            let ord = (letter as u64 - 'r' as u64) * 100 + n;
+            return (1, ord.saturating_add(1), lower);
         }
     }
     (2, 0, lower)
+}
+
+/// Base name shared by all volumes of one RAR set (lowercased, volume suffix
+/// removed), or None when the name is not a RAR volume name.
+pub(super) fn rar_set_key(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let base = lower
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&lower)
+        .to_string();
+    static RE_PART: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_OLD: OnceLock<regex::Regex> = OnceLock::new();
+    if let Some(m) = RE_PART
+        .get_or_init(|| regex::Regex::new(r"\.part\d+\.rar$").expect("re"))
+        .find(&base)
+    {
+        return Some(base[..m.start()].to_string());
+    }
+    if let Some(stripped) = base.strip_suffix(".rar") {
+        return Some(stripped.to_string());
+    }
+    if let Some(m) = RE_OLD
+        .get_or_init(|| regex::Regex::new(r"\.[r-z]\d{2}$").expect("re"))
+        .find(&base)
+    {
+        return Some(base[..m.start()].to_string());
+    }
+    None
 }
 
 pub(super) fn decode_nzb_bytes(raw: &[u8]) -> Result<String, String> {
@@ -406,7 +437,7 @@ pub(super) fn archive_type_of(name: &str) -> Option<&'static str> {
     static RE_ZIP: OnceLock<regex::Regex> = OnceLock::new();
     let n = name.to_ascii_lowercase();
     if RE_RAR
-        .get_or_init(|| regex::Regex::new(r"\.rar$|\.r\d+$").expect("re"))
+        .get_or_init(|| regex::Regex::new(r"\.rar$|\.[r-z]\d{2}$").expect("re"))
         .is_match(&n)
     {
         Some("rar")
@@ -447,7 +478,7 @@ pub(super) fn is_video(name: &str) -> bool {
 /// True when "sample" appears as its own token in the file name, e.g.
 /// "movie-sample.mkv", "movie.sample.mkv" or "Sample/movie.mkv".
 /// Unlike is_sample_like, this ignores the size: 1080p samples are often larger than 50 MiB.
-pub(super) fn has_sample_token(name: &str) -> bool {
+pub(crate) fn has_sample_token(name: &str) -> bool {
     static RE_SAMPLE: OnceLock<regex::Regex> = OnceLock::new();
     RE_SAMPLE
         .get_or_init(|| {
@@ -607,4 +638,46 @@ pub(super) fn resolve_effective_servers(
         }
     }
     enriched
+}
+
+/// Position of a named RAR volume within its set, for gap checks:
+/// partN -> N-1 (0-based), old style .rar -> 0, .rNN -> NN+1, .sNN.. -> rollover.
+pub(super) fn rar_volume_ordinal(name: &str) -> Option<(bool, u64)> {
+    let (kind, ord, _) = rar_volume_sort_key(name);
+    match kind {
+        0 => Some((true, ord.saturating_sub(1))),
+        1 => Some((false, ord)),
+        _ => None,
+    }
+}
+
+/// Check that named volumes of one set are numbered contiguously from the first
+/// volume. Returns a reason when a volume is missing or duplicated.
+pub(super) fn named_rar_gap(names: &[String]) -> Option<String> {
+    let mut ords: Vec<(bool, u64)> = Vec::new();
+    for n in names {
+        ords.push(rar_volume_ordinal(n)?);
+    }
+    if ords.len() <= 1 {
+        return None;
+    }
+    ords.sort();
+    if ords[0].1 != 0 {
+        return Some(format!(
+            "incomplete RAR set: the first volume is missing ({} volumes listed)",
+            ords.len()
+        ));
+    }
+    for w in ords.windows(2) {
+        if w[1].1 == w[0].1 {
+            return Some("incomplete RAR set: duplicate volume numbers".into());
+        }
+        if w[1].1 != w[0].1 + 1 {
+            return Some(format!(
+                "incomplete RAR set: volume {} is missing",
+                w[0].1 + 2
+            ));
+        }
+    }
+    None
 }

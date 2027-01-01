@@ -1,10 +1,10 @@
 //! HTTP route handlers for /roku.m3u8, /s/:id/:name, /stop, and /hlsv2/*.
 
 use super::{
-    build_vod_playlist, ffprobe_json, kill_all_jobs, kill_job, m3u8, segments, serve_file,
-    start_job_for, wait_playlist, ProbeCache,
+    build_vod_playlist, extract_dovi_info, ffprobe_json, kill_all_jobs, kill_job, m3u8,
+    master_stream_inf, roku_job_id, segments, serve_file, start_job_for, wait_playlist, ProbeCache,
 };
-use crate::util::{hash_id, query_url, random_token, safe_id};
+use crate::util::{query_url, random_token, safe_id};
 use crate::Shared;
 use axum::{
     extract::{Path as AxPath, RawQuery, State},
@@ -35,11 +35,14 @@ pub async fn roku_m3u8(State(app): State<Shared>, RawQuery(q): RawQuery) -> Resp
     let Some(url) = query_url(&q, &["url", "mediaURL"]) else {
         return (StatusCode::BAD_REQUEST, "missing url").into_response();
     };
-    let id = hash_id(&url);
+    let id = roku_job_id(&url, &q);
     if let Err(resp) = check_transcode_capacity(&app, &id).await {
         return resp;
     }
-    let dir = start_job_for(&app, &id, &url, &q, "roku").await;
+    let dir = match start_job_for(&app, &id, &url, &q, "roku").await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
     let (dur, probe_ok) = app
         .jobs
         .lock()
@@ -130,18 +133,26 @@ pub async fn hlsv2_master(
     if !safe_id(&id) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some(url) = query_url(&q, &["mediaURL"]) else {
+    let Some(url) = query_url(&q, &["mediaURL", "url"]) else {
         return (StatusCode::BAD_REQUEST, "mediaURL required").into_response();
     };
-    start_job_for(&app, &id, &url, &q, "hlsv2").await;
+    if let Err(resp) = check_transcode_capacity(&app, &id).await {
+        return resp;
+    }
+    if let Err(resp) = start_job_for(&app, &id, &url, &q, "hlsv2").await {
+        return resp;
+    }
+    let stream_inf = {
+        let jobs = app.jobs.lock().await;
+        match jobs.get(&id) {
+            Some(j) => master_stream_inf(&app.cfg, &j.probe, &j.query),
+            None => "#EXT-X-STREAM-INF:BANDWIDTH=5000000,CODECS=\"avc1.64001f,mp4a.40.2\",VIDEO-RANGE=SDR".to_string(),
+        }
+    };
     // Single variant, muxed audio+video, MPEG-TS. No EXT-X-MEDIA renditions.
     let body = format!(
-        "#EXTM3U
-#EXT-X-VERSION:3
-#EXT-X-STREAM-INF:BANDWIDTH=5000000,CODECS=\"avc1.64001f,mp4a.40.2\"
-video0.m3u8?{}
-",
-        q
+        "#EXTM3U\n#EXT-X-VERSION:3\n{}\nvideo0.m3u8?{}\n",
+        stream_inf, q
     );
     m3u8(body)
 }
@@ -187,10 +198,16 @@ pub async fn hlsv2_media(
             }
             None => {
                 drop(jobs);
-                let Some(url) = query_url(&q, &["mediaURL"]) else {
+                let Some(url) = query_url(&q, &["mediaURL", "url"]) else {
                     return StatusCode::NOT_FOUND.into_response();
                 };
-                start_job_for(&app, &id, &url, &q, "hlsv2").await
+                if let Err(resp) = check_transcode_capacity(&app, &id).await {
+                    return resp;
+                }
+                match start_job_for(&app, &id, &url, &q, "hlsv2").await {
+                    Ok(d) => d,
+                    Err(resp) => return resp,
+                }
             }
         }
     };
@@ -260,16 +277,24 @@ pub async fn hlsv2_probe(State(app): State<Shared>, RawQuery(q): RawQuery) -> Re
     if let Some(cached) = app.probe_cache.get(&cache_key).await {
         return Json(cached).into_response();
     }
-    let token = random_token();
-    app.tokens.lock().await.insert(token.clone(), url);
-    let res = ffprobe_json(&app, &token).await;
-    app.tokens.lock().await.remove(&token);
-    let Some(v) = res else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "probe failed"})),
-        )
-            .into_response();
+    let v = if let Some(raw) = app.probe_cache.get_raw(&cache_key).await {
+        raw
+    } else {
+        let token = random_token();
+        app.tokens.lock().await.insert(token.clone(), url);
+        let res = ffprobe_json(&app, &token).await;
+        app.tokens.lock().await.remove(&token);
+        let Some(raw) = res else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "probe failed"})),
+            )
+                .into_response();
+        };
+        app.probe_cache
+            .put_raw(cache_key.clone(), raw.clone())
+            .await;
+        raw
     };
     // Shape used by stremio-video and the Roku channel: format + streams[{track, codec, width, height, channels, isHdr, isDoVi}]
     let fmt = v.get("format").cloned().unwrap_or(serde_json::json!({}));
@@ -301,18 +326,8 @@ pub async fn hlsv2_probe(State(app): State<Shared>, RawQuery(q): RawQuery) -> Re
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
             let is_hdr = transfer == "smpte2084" || transfer == "arib-std-b67";
-            let is_dovi = s
-                .get("side_data_list")
-                .and_then(|l| l.as_array())
-                .map(|l| {
-                    l.iter().any(|d| {
-                        d.get("side_data_type")
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("")
-                            .contains("DOVI")
-                    })
-                })
-                .unwrap_or(false);
+            let (is_dovi, dv_profile, _dv_level, dv_bl_compat_id, dv_el_present) =
+                extract_dovi_info(s);
             let mut o = serde_json::json!({
                 "id": id,
                 "index": s.get("index").cloned().unwrap_or(serde_json::json!(0)),
@@ -325,8 +340,18 @@ pub async fn hlsv2_probe(State(app): State<Shared>, RawQuery(q): RawQuery) -> Re
             if kind == "video" {
                 o["width"] = s.get("width").cloned().unwrap_or(serde_json::json!(0));
                 o["height"] = s.get("height").cloned().unwrap_or(serde_json::json!(0));
+                o["profile"] = s.get("profile").cloned().unwrap_or(serde_json::Value::Null);
+                o["level"] = s.get("level").cloned().unwrap_or(serde_json::Value::Null);
+                o["colorTransfer"] = s
+                    .get("color_transfer")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
                 o["isHdr"] = serde_json::json!(is_hdr);
                 o["isDoVi"] = serde_json::json!(is_dovi);
+                o["dvProfile"] = serde_json::json!(dv_profile);
+                o["dvBlCompatId"] = serde_json::json!(dv_bl_compat_id);
+                o["dvElPresent"] =
+                    serde_json::json!(if is_dovi { Some(dv_el_present) } else { None });
                 o["pixFmt"] = s.get("pix_fmt").cloned().unwrap_or(serde_json::Value::Null);
             } else if kind == "audio" {
                 o["channels"] = s.get("channels").cloned().unwrap_or(serde_json::json!(0));

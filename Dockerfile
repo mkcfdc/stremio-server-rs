@@ -59,7 +59,7 @@ RUN set -eu; \
       --enable-muxer=hls,mpegts,mp4,mov,matroska,mjpeg,image2,ass,srt,webvtt,null,mp4 \
       --enable-muxer=ipod \
       --enable-filter=scale,format,aformat,aresample,anull,null,hwupload,hwdownload,scale_vaapi,copy,null \
-      --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,aac_adtstoasc,null,dca_core,mjpeg2jpeg \
+      --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,aac_adtstoasc,null,dca_core,mjpeg2jpeg,dovi_rpu,dovi_split,hevc_metadata,av1_metadata \
       --enable-hwaccel=h264_vaapi,hevc_vaapi,vp9_vaapi,av1_vaapi,mpeg2_vaapi,vc1_vaapi \
       >/tmp/conf.log 2>&1 || { tail -40 /tmp/conf.log; exit 1; }; \
     make -j"$(nproc)" >/dev/null; \

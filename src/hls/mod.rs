@@ -71,12 +71,14 @@ type ProbeCacheState = (HashMap<String, ProbeEntry>, VecDeque<String>);
 
 pub struct ProbeCache {
     inner: Mutex<ProbeCacheState>,
+    raw: Mutex<ProbeCacheState>,
 }
 
 impl ProbeCache {
     pub(crate) fn new() -> Self {
         Self {
             inner: Mutex::new((HashMap::new(), VecDeque::new())),
+            raw: Mutex::new((HashMap::new(), VecDeque::new())),
         }
     }
 
@@ -86,8 +88,8 @@ impl ProbeCache {
         hex(&h.finalize())
     }
 
-    pub(crate) async fn get(&self, key: &str) -> Option<serde_json::Value> {
-        let mut guard = self.inner.lock().await;
+    async fn get_from(store: &Mutex<ProbeCacheState>, key: &str) -> Option<serde_json::Value> {
+        let mut guard = store.lock().await;
         if let Some((ts, val)) = guard.0.get(key) {
             if ts.elapsed() < PROBE_CACHE_TTL {
                 return Some(val.clone());
@@ -97,8 +99,8 @@ impl ProbeCache {
         None
     }
 
-    pub(crate) async fn put(&self, key: String, val: serde_json::Value) {
-        let mut guard = self.inner.lock().await;
+    async fn put_into(store: &Mutex<ProbeCacheState>, key: String, val: serde_json::Value) {
+        let mut guard = store.lock().await;
         if !guard.0.contains_key(&key) {
             while guard.0.len() >= PROBE_CACHE_MAX {
                 if let Some(old) = guard.1.pop_front() {
@@ -110,6 +112,22 @@ impl ProbeCache {
             guard.1.push_back(key.clone());
         }
         guard.0.insert(key, (Instant::now(), val));
+    }
+
+    pub(crate) async fn get(&self, key: &str) -> Option<serde_json::Value> {
+        Self::get_from(&self.inner, key).await
+    }
+
+    pub(crate) async fn put(&self, key: String, val: serde_json::Value) {
+        Self::put_into(&self.inner, key, val).await
+    }
+
+    pub(crate) async fn get_raw(&self, key: &str) -> Option<serde_json::Value> {
+        Self::get_from(&self.raw, key).await
+    }
+
+    pub(crate) async fn put_raw(&self, key: String, val: serde_json::Value) {
+        Self::put_into(&self.raw, key, val).await
     }
 }
 
@@ -158,18 +176,97 @@ pub(crate) async fn ffprobe_json(app: &Shared, token: &str) -> Option<serde_json
     serde_json::from_slice(&out.stdout).ok()
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct Probe {
     pub vcodec: String,
+    pub vprofile: String,
+    pub vlevel: i32,
     pub width: u32,
+    pub height: u32,
     pub pix_fmt: String,
+    pub color_transfer: String,
+    pub color_primaries: String,
+    pub color_space: String,
+    pub is_hdr: bool,
+    pub is_dovi: bool,
+    pub dv_profile: Option<u8>,
+    pub dv_level: Option<u8>,
+    pub dv_bl_compat_id: Option<u8>,
+    pub dv_el_present: bool,
+    pub vbitrate: u64,
     pub acodec: String,
     pub channels: u32,
+    pub abitrate: u64,
+    pub format_bitrate: u64,
     pub duration: f64,
     pub ok: bool,
 }
 
-fn summarize(v: &serde_json::Value) -> Probe {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DoviStripPlan {
+    /// Normal mode (stripDoVi not requested) or source is not Dolby Vision.
+    None,
+    /// DV Profile 8.1 (or compatible HDR10 base layer): strip RPU with dovi_rpu=strip=1.
+    StripRpuHdr10,
+    /// DV Profile 8.4 (HLG base layer): strip RPU with dovi_rpu=strip=1; output is HLG.
+    StripRpuHlg,
+    /// DV Profile 8.2 (SDR base layer): strip RPU with dovi_rpu=strip=1; output is SDR.
+    StripRpuSdr,
+    /// DV Profile 7 (dual-layer BL+EL+RPU, HDR10 base layer): dovi_split=mode=bl,dovi_rpu=strip=1.
+    SplitAndStripP7,
+    /// DV Profile 5 (or Profile 10.0 / no compatible base layer): cannot strip without re-encoding.
+    UnsupportedProfile5,
+}
+
+fn parse_u64_json(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+}
+
+pub(crate) fn extract_dovi_info(
+    s: &serde_json::Value,
+) -> (bool, Option<u8>, Option<u8>, Option<u8>, bool) {
+    let mut is_dovi = false;
+    let mut dv_profile = None;
+    let mut dv_level = None;
+    let mut dv_bl_compat_id = None;
+    let mut dv_el_present = false;
+    if let Some(list) = s.get("side_data_list").and_then(|l| l.as_array()) {
+        for d in list {
+            let stype = d
+                .get("side_data_type")
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            if stype.contains("DOVI") {
+                is_dovi = true;
+                if let Some(v) = d.get("dv_profile").and_then(parse_u64_json) {
+                    dv_profile = Some(v as u8);
+                }
+                if let Some(v) = d.get("dv_level").and_then(parse_u64_json) {
+                    dv_level = Some(v as u8);
+                }
+                if let Some(v) = d
+                    .get("dv_bl_signal_compatibility_id")
+                    .and_then(parse_u64_json)
+                {
+                    dv_bl_compat_id = Some(v as u8);
+                }
+                if let Some(v) = d.get("el_present_flag").and_then(parse_u64_json) {
+                    dv_el_present = v != 0;
+                }
+            }
+        }
+    }
+    (
+        is_dovi,
+        dv_profile,
+        dv_level,
+        dv_bl_compat_id,
+        dv_el_present,
+    )
+}
+
+pub(crate) fn summarize(v: &serde_json::Value) -> Probe {
     let mut p = Probe::default();
     if let Some(streams) = v.get("streams").and_then(|s| s.as_array()) {
         for s in streams {
@@ -179,42 +276,419 @@ fn summarize(v: &serde_json::Value) -> Probe {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-            if kind == "video" && p.vcodec.is_empty() && codec != "mjpeg" && codec != "png" {
+            if kind == "video"
+                && p.vcodec.is_empty()
+                && !matches!(codec.as_str(), "mjpeg" | "png" | "bmp" | "gif")
+            {
                 p.vcodec = codec;
+                p.vprofile = s
+                    .get("profile")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                p.vlevel = s.get("level").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
                 p.width = s.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                p.height = s.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                 p.pix_fmt = s
                     .get("pix_fmt")
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .to_string();
+                p.color_transfer = s
+                    .get("color_transfer")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                p.color_primaries = s
+                    .get("color_primaries")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                p.color_space = s
+                    .get("color_space")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                p.is_hdr = p.color_transfer == "smpte2084" || p.color_transfer == "arib-std-b67";
+                let (is_dovi, dv_profile, dv_level, dv_bl_compat_id, dv_el_present) =
+                    extract_dovi_info(s);
+                p.is_dovi = is_dovi;
+                p.dv_profile = dv_profile;
+                p.dv_level = dv_level;
+                p.dv_bl_compat_id = dv_bl_compat_id;
+                p.dv_el_present = dv_el_present;
+                p.vbitrate = s.get("bit_rate").and_then(parse_u64_json).unwrap_or(0);
             } else if kind == "audio" && p.acodec.is_empty() {
                 p.acodec = codec;
                 p.channels = s.get("channels").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                p.abitrate = s.get("bit_rate").and_then(parse_u64_json).unwrap_or(0);
             }
         }
     }
-    p.duration = v
-        .get("format")
-        .and_then(|f| f.get("duration"))
-        .and_then(|d| {
-            d.as_str()
-                .and_then(|s| s.parse::<f64>().ok())
-                .or_else(|| d.as_f64())
-        })
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .unwrap_or(0.0);
+    if let Some(fmt) = v.get("format") {
+        p.duration = fmt
+            .get("duration")
+            .and_then(|d| {
+                d.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| d.as_f64())
+            })
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0);
+        p.format_bitrate = fmt.get("bit_rate").and_then(parse_u64_json).unwrap_or(0);
+    }
     p.ok = !p.vcodec.is_empty();
     p
 }
 
-fn video_copy_ok(p: &Probe, max_width: u32) -> bool {
-    p.vcodec == "h264"
-        && !(p.pix_fmt.contains("10") || p.pix_fmt.contains("12"))
-        && (p.width <= max_width || p.width <= 1920)
+pub(crate) fn query_bool(query: &str, names: &[&str]) -> bool {
+    query_str(query, names)
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
 }
 
-fn audio_copy_ok(p: &Probe) -> bool {
-    matches!(p.acodec.as_str(), "aac" | "ac3" | "eac3") && p.channels > 0 && p.channels <= 6
+pub(crate) fn query_u32(query: &str, names: &[&str]) -> Option<u32> {
+    query_str(query, names).and_then(|v| v.parse::<u32>().ok())
+}
+
+pub(crate) fn strip_dovi_requested(query: &str) -> bool {
+    query_bool(query, &["stripDoVi", "hdr10"])
+        || query_str(query, &["doviMode", "dovi"])
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "hdr10" | "strip"))
+            .unwrap_or(false)
+}
+
+pub(crate) fn force_video_transcode(query: &str) -> bool {
+    query_bool(query, &["forceVideoTranscode", "forceTranscode"])
+}
+
+pub(crate) fn dovi_strip_plan(p: &Probe, query: &str) -> DoviStripPlan {
+    if !strip_dovi_requested(query) || !p.is_dovi {
+        return DoviStripPlan::None;
+    }
+    match p.dv_profile {
+        Some(5) => DoviStripPlan::UnsupportedProfile5,
+        Some(7) => DoviStripPlan::SplitAndStripP7,
+        Some(8) => match p.dv_bl_compat_id {
+            Some(0) => DoviStripPlan::UnsupportedProfile5,
+            Some(4) => DoviStripPlan::StripRpuHlg,
+            Some(2) => DoviStripPlan::StripRpuSdr,
+            _ => DoviStripPlan::StripRpuHdr10,
+        },
+        Some(10) => match p.dv_bl_compat_id {
+            Some(0) => DoviStripPlan::UnsupportedProfile5,
+            Some(4) => DoviStripPlan::StripRpuHlg,
+            Some(2) => DoviStripPlan::StripRpuSdr,
+            _ => DoviStripPlan::StripRpuHdr10,
+        },
+        Some(4) => {
+            if p.dv_el_present {
+                DoviStripPlan::SplitAndStripP7
+            } else {
+                DoviStripPlan::StripRpuSdr
+            }
+        }
+        _ => {
+            if p.dv_bl_compat_id == Some(0) {
+                DoviStripPlan::UnsupportedProfile5
+            } else if p.dv_el_present {
+                DoviStripPlan::SplitAndStripP7
+            } else {
+                DoviStripPlan::StripRpuHdr10
+            }
+        }
+    }
+}
+
+fn is_high_bit_depth(pix_fmt: &str) -> bool {
+    pix_fmt.contains("10") || pix_fmt.contains("12")
+}
+
+fn normalize_vcodec(c: &str) -> &str {
+    match c {
+        "h265" | "hevc10" | "h265-10" | "main10" => "hevc",
+        "avc" | "avc1" => "h264",
+        other => other,
+    }
+}
+
+/// Codecs that FFmpeg's MPEG-TS HLS muxer can stream-copy cleanly.
+fn mpegts_video_copy_supported(vcodec: &str) -> bool {
+    matches!(vcodec, "h264" | "hevc" | "mpeg2video" | "av1")
+}
+
+pub(crate) fn effective_max_width(cfg: &Config, query: &str) -> u32 {
+    query_u32(query, &["maxWidth"])
+        .unwrap_or(cfg.max_width)
+        .clamp(320, 3840)
+}
+
+pub(crate) fn video_copy_ok(p: &Probe, cfg: &Config, query: &str) -> bool {
+    if !p.ok || force_video_transcode(query) {
+        return false;
+    }
+    if strip_dovi_requested(query) {
+        if dovi_strip_plan(p, query) == DoviStripPlan::UnsupportedProfile5 {
+            return false;
+        }
+        return matches!(p.vcodec.as_str(), "hevc" | "h264" | "av1");
+    }
+    let allowed_v = query_all(query, "videoCodecs");
+    let req_max_w = query_u32(query, &["maxWidth"]);
+    // Legacy default for clients that send neither videoCodecs nor maxWidth.
+    if allowed_v.is_empty() && req_max_w.is_none() {
+        return p.vcodec == "h264"
+            && !is_high_bit_depth(&p.pix_fmt)
+            && (p.width <= cfg.max_width || p.width <= 1920);
+    }
+    if !mpegts_video_copy_supported(&p.vcodec) {
+        return false;
+    }
+    let codec_allowed = if allowed_v.is_empty() {
+        p.vcodec == "h264"
+    } else {
+        allowed_v.iter().any(|c| {
+            let lc = c.to_ascii_lowercase();
+            normalize_vcodec(&lc) == p.vcodec
+        })
+    };
+    if !codec_allowed {
+        return false;
+    }
+    let width_ok = match req_max_w {
+        Some(mw) => p.width <= mw.clamp(320, 3840),
+        None => p.width <= cfg.max_width || p.width <= 1920,
+    };
+    if !width_ok {
+        return false;
+    }
+    let hi_bit = is_high_bit_depth(&p.pix_fmt);
+    if p.vcodec == "h264" && hi_bit {
+        return false;
+    }
+    if p.is_dovi && !query_bool(query, &["allowDoVi"]) {
+        return false;
+    }
+    if p.is_hdr && !query_bool(query, &["allowHdr"]) {
+        return false;
+    }
+    if hi_bit {
+        let allows_10bit = query_bool(query, &["allow10bit", "allowHdr"])
+            || query_u32(query, &["maxBitDepth"]).unwrap_or(8) >= 10
+            || allowed_v.iter().any(|c| {
+                let lc = c.to_ascii_lowercase();
+                matches!(lc.as_str(), "hevc10" | "h265-10" | "main10")
+            });
+        if !allows_10bit {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn audio_copy_ok(p: &Probe, query: &str) -> bool {
+    if !p.ok || p.acodec.is_empty() {
+        return false;
+    }
+    let max_ch: u32 = query_u32(query, &["maxAudioChannels"])
+        .unwrap_or(6)
+        .clamp(1, 8);
+    let allowed = query_all(query, "audioCodecs");
+    let codec_ok = if !allowed.is_empty() {
+        allowed.iter().any(|c| {
+            c == "*" || c.eq_ignore_ascii_case("copy") || c.eq_ignore_ascii_case(&p.acodec)
+        })
+    } else {
+        matches!(p.acodec.as_str(), "aac" | "ac3" | "eac3")
+    };
+    codec_ok && p.channels > 0 && p.channels <= max_ch
+}
+
+/// Canonical job ID for /roku.m3u8 that includes both the source URL and all
+/// relevant playback/capability query parameters so mismatched requests never
+/// collide on the same active job.
+pub(crate) fn roku_job_id(url: &str, query: &str) -> String {
+    let mut vcodecs: Vec<String> = query_all(query, "videoCodecs")
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    vcodecs.sort();
+    vcodecs.dedup();
+    let mut acodecs: Vec<String> = query_all(query, "audioCodecs")
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    acodecs.sort();
+    acodecs.dedup();
+    let max_w = query_u32(query, &["maxWidth"])
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let max_ch = query_u32(query, &["maxAudioChannels"])
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let max_bd = query_u32(query, &["maxBitDepth"])
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let strip = strip_dovi_requested(query);
+    let force_v = force_video_transcode(query);
+    let allow_hdr = query_bool(query, &["allowHdr"]);
+    let allow_dovi = query_bool(query, &["allowDoVi"]);
+    let allow_10 = query_bool(query, &["allow10bit"]);
+    let key = format!(
+        "{}|vc={}|mw={}|ac={}|mc={}|bd={}|sdv={}|fv={}|hdr={}|dv={}|b10={}",
+        url,
+        vcodecs.join(","),
+        max_w,
+        acodecs.join(","),
+        max_ch,
+        max_bd,
+        strip as u8,
+        force_v as u8,
+        allow_hdr as u8,
+        allow_dovi as u8,
+        allow_10 as u8,
+    );
+    crate::util::hash_id(&key)
+}
+
+/// Build accurate HLS EXT-X-STREAM-INF attributes (BANDWIDTH, CODECS, VIDEO-RANGE,
+/// optional RESOLUTION) for the actual output of a job.
+pub(crate) fn master_stream_inf(cfg: &Config, p: &Probe, query: &str) -> String {
+    let copy_v = video_copy_ok(p, cfg, query);
+    let copy_a = audio_copy_ok(p, query);
+    let dovi_plan = dovi_strip_plan(p, query);
+    let eff_max_w = effective_max_width(cfg, query);
+
+    let vcodec_str = if copy_v {
+        match p.vcodec.as_str() {
+            "h264" => {
+                let prof = match p.vprofile.to_ascii_lowercase().as_str() {
+                    "constrained baseline" | "baseline" => "42e0",
+                    "main" => "4d40",
+                    "high 10" => "6e00",
+                    _ => "6400",
+                };
+                let lvl = if p.vlevel > 0 && p.vlevel <= 255 {
+                    p.vlevel as u8
+                } else if p.width > 1280 {
+                    40
+                } else {
+                    31
+                };
+                format!("avc1.{}{:02x}", prof, lvl)
+            }
+            "hevc" => {
+                let is_main10 =
+                    p.vprofile.to_ascii_lowercase().contains("10") || is_high_bit_depth(&p.pix_fmt);
+                let (prof_id, compat) = if is_main10 { (2, 4) } else { (1, 6) };
+                let lvl = if p.vlevel > 0 {
+                    p.vlevel
+                } else if p.width > 1920 {
+                    150
+                } else {
+                    120
+                };
+                format!("hvc1.{}.{}.L{}.B0", prof_id, compat, lvl)
+            }
+            "av1" => {
+                let bits = if is_high_bit_depth(&p.pix_fmt) {
+                    "10"
+                } else {
+                    "08"
+                };
+                format!("av01.0.08M.{}", bits)
+            }
+            _ => "avc1.64001f".to_string(),
+        }
+    } else if eff_max_w > 1280 {
+        "avc1.640028".to_string()
+    } else {
+        "avc1.64001f".to_string()
+    };
+
+    let acodec_str = if p.ok && p.acodec.is_empty() {
+        None
+    } else if copy_a {
+        Some(match p.acodec.as_str() {
+            "ac3" => "ac-3",
+            "eac3" => "ec-3",
+            "mp3" => "mp4a.40.34",
+            _ => "mp4a.40.2",
+        })
+    } else {
+        Some("mp4a.40.2")
+    };
+
+    let codecs = match acodec_str {
+        Some(a) => format!("{},{}", vcodec_str, a),
+        None => vcodec_str,
+    };
+
+    let video_range = if !copy_v {
+        "SDR"
+    } else {
+        match dovi_plan {
+            DoviStripPlan::StripRpuHdr10 | DoviStripPlan::SplitAndStripP7 => "PQ",
+            DoviStripPlan::StripRpuHlg => "HLG",
+            DoviStripPlan::StripRpuSdr => "SDR",
+            DoviStripPlan::None | DoviStripPlan::UnsupportedProfile5 => {
+                match p.color_transfer.as_str() {
+                    "smpte2084" => "PQ",
+                    "arib-std-b67" => "HLG",
+                    _ => "SDR",
+                }
+            }
+        }
+    };
+
+    let audio_bw: u64 = if copy_a && p.abitrate > 0 {
+        p.abitrate
+    } else if p.channels > 2 {
+        384_000
+    } else {
+        192_000
+    };
+
+    let bandwidth: u64 = if copy_v {
+        if p.vbitrate > 0 {
+            p.vbitrate.saturating_add(audio_bw)
+        } else if p.format_bitrate > 0 {
+            p.format_bitrate
+        } else if p.width > 1920 {
+            20_000_000
+        } else if p.width > 1280 {
+            8_000_000
+        } else {
+            4_000_000
+        }
+    } else {
+        let v_est = if eff_max_w > 1920 {
+            12_000_000
+        } else if eff_max_w > 1280 {
+            6_000_000
+        } else {
+            3_500_000
+        };
+        v_est + audio_bw
+    };
+
+    let res_attr = if p.width > 0 && p.height > 0 {
+        let (rw, rh) = if copy_v || p.width <= eff_max_w {
+            (p.width, p.height)
+        } else {
+            let scaled_h =
+                (((p.height as u64 * eff_max_w as u64) / p.width as u64) & !1).max(2) as u32;
+            (eff_max_w, scaled_h)
+        };
+        format!(",RESOLUTION={}x{}", rw, rh)
+    } else {
+        String::new()
+    };
+
+    format!(
+        "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\",VIDEO-RANGE={}{}",
+        bandwidth, codecs, video_range, res_attr
+    )
 }
 
 /// Seconds without a first segment before a hardware encoder is treated as failed.
@@ -257,7 +731,8 @@ fn ffmpeg_args(
 ) -> Vec<String> {
     let s = |x: &str| x.to_string();
     let mut a = vec![s("-nostdin"), s("-hide_banner"), s("-v"), s("error")];
-    let copy_v = video_copy_ok(p, cfg.max_width);
+    let copy_v = video_copy_ok(p, cfg, query);
+    let dovi_plan = dovi_strip_plan(p, query);
     let hwdec = match cfg.hwdecode.as_str() {
         "none" => s("none"),
         "auto" => {
@@ -303,8 +778,19 @@ fn ffmpeg_args(
     ]);
     if copy_v {
         a.extend([s("-c:v"), s("copy")]);
+        match dovi_plan {
+            DoviStripPlan::StripRpuHdr10
+            | DoviStripPlan::StripRpuHlg
+            | DoviStripPlan::StripRpuSdr => {
+                a.extend([s("-bsf:v"), s("dovi_rpu=strip=1")]);
+            }
+            DoviStripPlan::SplitAndStripP7 => {
+                a.extend([s("-bsf:v"), s("dovi_split=mode=bl,dovi_rpu=strip=1")]);
+            }
+            DoviStripPlan::None | DoviStripPlan::UnsupportedProfile5 => {}
+        }
     } else {
-        let w = cfg.max_width;
+        let w = effective_max_width(cfg, query);
         match encoder {
             "h264_vaapi" => {
                 if vaapi_frames {
@@ -372,17 +858,10 @@ fn ffmpeg_args(
         ]);
     }
     if !p.ok || !p.acodec.is_empty() {
-        let max_ch: u32 = query_str(query, &["maxAudioChannels"])
-            .and_then(|v| v.parse().ok())
+        let max_ch: u32 = query_u32(query, &["maxAudioChannels"])
             .unwrap_or(6)
             .clamp(1, 6);
-        let allowed = query_all(query, "audioCodecs");
-        let codec_ok = if !allowed.is_empty() {
-            allowed.iter().any(|c| c.eq_ignore_ascii_case(&p.acodec))
-        } else {
-            matches!(p.acodec.as_str(), "aac" | "ac3" | "eac3")
-        };
-        if p.ok && codec_ok && p.channels > 0 && p.channels <= max_ch {
+        if audio_copy_ok(p, query) {
             a.extend([s("-c:a"), s("copy")]);
         } else {
             let out_ch = if p.channels > 0 {
@@ -614,27 +1093,52 @@ pub(super) async fn start_job_for(
     url: &str,
     query: &str,
     route: &'static str,
-) -> PathBuf {
+) -> Result<PathBuf, Response> {
     {
         let mut jobs = app.jobs.lock().await;
         if let Some(j) = jobs.get_mut(id) {
             j.touched = Instant::now();
-            return j.dir.clone();
+            return Ok(j.dir.clone());
         }
     }
-    let dir = app.cfg.cache.join(id);
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    let _ = tokio::fs::create_dir_all(&dir).await;
     let token = register_token(app, url.to_string()).await;
     let t0 = Instant::now();
-    let p = ffprobe_json(app, &token)
-        .await
-        .map(|v| summarize(&v))
-        .unwrap_or_default();
+    let probe_key = ProbeCache::key_for_url(url);
+    let (p, probe_cached) = if let Some(raw) = app.probe_cache.get_raw(&probe_key).await {
+        (summarize(&raw), true)
+    } else {
+        match ffprobe_json(app, &token).await {
+            Some(raw) => {
+                app.probe_cache.put_raw(probe_key, raw.clone()).await;
+                (summarize(&raw), false)
+            }
+            None => (Probe::default(), false),
+        }
+    };
+    let dovi_plan = dovi_strip_plan(&p, query);
+    if dovi_plan == DoviStripPlan::UnsupportedProfile5 {
+        app.tokens.lock().await.remove(&token);
+        log_warn(&format!(
+            "job {} refused: Dolby Vision profile {:?} (bl_compat={:?}) has no HDR10/SDR base layer",
+            id, p.dv_profile, p.dv_bl_compat_id
+        ));
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            axum::Json(serde_json::json!({
+                "error": "Dolby Vision Profile 5 has no HDR10 base layer and cannot be remuxed to HDR10 without re-encoding",
+                "dvProfile": p.dv_profile,
+                "dvBlCompatId": p.dv_bl_compat_id,
+            })),
+        )
+            .into_response());
+    }
+    let copy_v = video_copy_ok(&p, &app.cfg, query);
+    let copy_a = audio_copy_ok(&p, query);
     log(&format!(
-        "job {} probe {:.1}s ok={} video={} {}w audio={} {}ch -> video {}, audio {}",
+        "job {} probe {:.2}s (cached={}) ok={} video={} {}w audio={} {}ch dovi={:?} -> video {}, audio {}",
         id,
         t0.elapsed().as_secs_f32(),
+        probe_cached,
         p.ok,
         if p.vcodec.is_empty() { "?" } else { &p.vcodec },
         p.width,
@@ -644,16 +1148,15 @@ pub(super) async fn start_job_for(
             &p.acodec
         },
         p.channels,
-        if video_copy_ok(&p, app.cfg.max_width) {
-            "copy"
-        } else {
-            "transcode"
-        },
-        if audio_copy_ok(&p) { "copy" } else { "aac" }
+        dovi_plan,
+        if copy_v { "copy" } else { "transcode" },
+        if copy_a { "copy" } else { "aac" }
     ));
+    let dir = app.cfg.cache.join(id);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    let _ = tokio::fs::create_dir_all(&dir).await;
     let src = local_src(app, &token);
     let encoder = pick_encoder(app);
-    let copy_v = video_copy_ok(&p, app.cfg.max_width);
     let cache_key = compute_cache_key(app, url, &p, &encoder, query, route).await;
     // Start encoding at segment 0 unless it is cached; the cache worker then keeps
     // ffmpeg ahead of playback, starting at the first uncached segment.
@@ -701,7 +1204,7 @@ pub(super) async fn start_job_for(
     if watch {
         watch_hw_encoder(app, id);
     }
-    dir
+    Ok(dir)
 }
 
 pub(super) async fn wait_playlist(dir: &Path, max: Duration) -> String {
@@ -894,7 +1397,7 @@ pub(super) async fn serve_file(app: &Shared, id: &str, name: &str) -> Response {
                                 j.child = spawn_ffmpeg(app, &args);
                                 j.encoder_used = enc.clone();
                                 if is_hw_encoder(&enc)
-                                    && !video_copy_ok(&j.probe, app.cfg.max_width)
+                                    && !video_copy_ok(&j.probe, &app.cfg, &j.query)
                                 {
                                     j.fell_back = false;
                                     watch_hw_encoder(app, id);
@@ -986,21 +1489,26 @@ pub async fn reaper(app: Shared) {
 pub const CACHE_READAHEAD_SEGS: usize = 15;
 
 fn profile_string(app: &Shared, p: &Probe, encoder: &str, query: &str, route: &str) -> String {
-    let copy_v = video_copy_ok(p, app.cfg.max_width);
-    let max_ch: u32 = query_str(query, &["maxAudioChannels"])
-        .and_then(|v| v.parse().ok())
+    let copy_v = video_copy_ok(p, &app.cfg, query);
+    let eff_max_w = effective_max_width(&app.cfg, query);
+    let max_ch: u32 = query_u32(query, &["maxAudioChannels"])
         .unwrap_or(6)
         .clamp(1, 6);
     let mut allowed = query_all(query, "audioCodecs");
     allowed.sort();
+    let mut vallowed = query_all(query, "videoCodecs");
+    vallowed.sort();
     format!(
-        "v2|enc={}|copyv={}|maxw={}|preset={}|crf={}|hwdec={}|acodec={}|ach={}|maxch={}|allowed={}|seg={}|route={route}|mpegts",
+        "v3|enc={}|copyv={}|maxw={}|preset={}|crf={}|hwdec={}|vc={}|sdv={}|fv={}|acodec={}|ach={}|maxch={}|allowed={}|seg={}|route={route}|mpegts",
         if copy_v { "copy" } else { encoder },
         copy_v,
-        app.cfg.max_width,
+        eff_max_w,
         app.cfg.preset,
         app.cfg.crf,
         app.cfg.hwdecode,
+        vallowed.join(",").to_ascii_lowercase(),
+        strip_dovi_requested(query) as u8,
+        force_video_transcode(query) as u8,
         p.acodec,
         p.channels,
         max_ch,
@@ -1077,8 +1585,7 @@ async fn compute_cache_key(
     query: &str,
     route: &str,
 ) -> Option<String> {
-    if !app.seg_cache.enabled() || !p.ok || p.duration <= 0.0 || video_copy_ok(p, app.cfg.max_width)
-    {
+    if !app.seg_cache.enabled() || !p.ok || p.duration <= 0.0 || video_copy_ok(p, &app.cfg, query) {
         return None;
     }
     let identity = segcache::source_identity(url);
@@ -1099,7 +1606,7 @@ pub(crate) fn monitor_job_running(j: &mut Job) -> bool {
 }
 
 pub(crate) fn monitor_video_copy(app: &crate::App, j: &Job) -> bool {
-    video_copy_ok(&j.probe, app.cfg.max_width)
+    video_copy_ok(&j.probe, &app.cfg, &j.query)
 }
 
 fn child_running(j: &mut Job) -> bool {
@@ -1232,7 +1739,7 @@ async fn restart_at(app: &Shared, id: &str, start: usize, why: &str) {
     let args = ffmpeg_args(&app.cfg, &j.probe, &enc, &src, &j.dir, &j.query, start);
     j.child = spawn_ffmpeg(app, &args);
     j.encoder_used = enc.clone();
-    let watch = is_hw_encoder(&enc) && !video_copy_ok(&j.probe, app.cfg.max_width);
+    let watch = is_hw_encoder(&enc) && !video_copy_ok(&j.probe, &app.cfg, &j.query);
     if watch {
         j.fell_back = false;
     }

@@ -1235,3 +1235,319 @@ async fn nzb_missing_articles_are_classified_and_cached() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let _ = std::fs::remove_dir_all(tmp);
 }
+
+#[tokio::test]
+async fn test_dovi_strip_plans_device_copy_and_roku_job_id() {
+    let cfg = Config::from_env();
+
+    // 1. Roku job ID includes relevant params, insensitive to param order
+    let u = "http://127.0.0.1:9999/movie.mkv";
+    let id_a = hls::roku_job_id(
+        u,
+        "videoCodecs=h264&videoCodecs=hevc&audioCodecs=ac3&audioCodecs=aac&maxWidth=1920",
+    );
+    let id_b = hls::roku_job_id(
+        u,
+        "audioCodecs=aac&videoCodecs=hevc,h264&audioCodecs=ac3&maxWidth=1920",
+    );
+    let id_c = hls::roku_job_id(u, "videoCodecs=h264&maxWidth=1280");
+    let id_d = hls::roku_job_id(u, "videoCodecs=h264&maxWidth=1280&stripDoVi=1");
+    assert_eq!(id_a, id_b);
+    assert_ne!(id_a, id_c);
+    assert_ne!(id_c, id_d);
+
+    // 2. DV profile plans
+    let mk_dv = |prof: u8, compat: u8, el: bool| hls::Probe {
+        vcodec: "hevc".into(),
+        vprofile: "Main 10".into(),
+        vlevel: 150,
+        width: 3840,
+        height: 2160,
+        pix_fmt: "yuv420p10le".into(),
+        color_transfer: "smpte2084".into(),
+        is_hdr: true,
+        is_dovi: true,
+        dv_profile: Some(prof),
+        dv_bl_compat_id: Some(compat),
+        dv_el_present: el,
+        acodec: "eac3".into(),
+        channels: 6,
+        duration: 120.0,
+        ok: true,
+        ..Default::default()
+    };
+
+    assert_eq!(
+        hls::dovi_strip_plan(&mk_dv(8, 1, false), "stripDoVi=1"),
+        hls::DoviStripPlan::StripRpuHdr10
+    );
+    assert_eq!(
+        hls::dovi_strip_plan(&mk_dv(7, 1, true), "stripDoVi=1"),
+        hls::DoviStripPlan::SplitAndStripP7
+    );
+    assert_eq!(
+        hls::dovi_strip_plan(&mk_dv(8, 4, false), "stripDoVi=1"),
+        hls::DoviStripPlan::StripRpuHlg
+    );
+    assert_eq!(
+        hls::dovi_strip_plan(&mk_dv(8, 2, false), "stripDoVi=1"),
+        hls::DoviStripPlan::StripRpuSdr
+    );
+    assert_eq!(
+        hls::dovi_strip_plan(&mk_dv(5, 0, false), "stripDoVi=1"),
+        hls::DoviStripPlan::UnsupportedProfile5
+    );
+    assert_eq!(
+        hls::dovi_strip_plan(&mk_dv(8, 1, false), ""),
+        hls::DoviStripPlan::None
+    );
+
+    // 3. Device-aware audio-only transcode vs legacy default
+    let hevc8_dts = hls::Probe {
+        vcodec: "hevc".into(),
+        vprofile: "Main".into(),
+        vlevel: 120,
+        width: 1920,
+        height: 1080,
+        pix_fmt: "yuv420p".into(),
+        acodec: "dts".into(),
+        channels: 6,
+        duration: 60.0,
+        ok: true,
+        ..Default::default()
+    };
+    // Legacy default (no videoCodecs): HEVC must transcode
+    assert!(!hls::video_copy_ok(&hevc8_dts, &cfg, ""));
+    // With Roku HEVC cap + 1920 maxWidth: copy video, transcode audio only
+    assert!(hls::video_copy_ok(
+        &hevc8_dts,
+        &cfg,
+        "videoCodecs=h264&videoCodecs=hevc&maxWidth=1920&audioCodecs=aac,ac3,eac3"
+    ));
+    assert!(!hls::audio_copy_ok(
+        &hevc8_dts,
+        "videoCodecs=h264&videoCodecs=hevc&maxWidth=1920&audioCodecs=aac,ac3,eac3"
+    ));
+    // Exceeds maxWidth=1280: must transcode
+    assert!(!hls::video_copy_ok(
+        &hevc8_dts,
+        &cfg,
+        "videoCodecs=h264&videoCodecs=hevc&maxWidth=1280"
+    ));
+    // Explicit fallback to full encode
+    assert!(!hls::video_copy_ok(
+        &hevc8_dts,
+        &cfg,
+        "videoCodecs=hevc&maxWidth=1920&forceVideoTranscode=1"
+    ));
+
+    // HEVC 10-bit SDR requires 10-bit declaration
+    let mut hevc10_sdr = hevc8_dts.clone();
+    hevc10_sdr.pix_fmt = "yuv420p10le".into();
+    assert!(!hls::video_copy_ok(
+        &hevc10_sdr,
+        &cfg,
+        "videoCodecs=hevc&maxWidth=1920"
+    ));
+    assert!(hls::video_copy_ok(
+        &hevc10_sdr,
+        &cfg,
+        "videoCodecs=hevc&maxBitDepth=10&maxWidth=1920"
+    ));
+    assert!(hls::video_copy_ok(
+        &hevc10_sdr,
+        &cfg,
+        "videoCodecs=hevc10&maxWidth=1920"
+    ));
+
+    // VP9 is not supported in MPEG-TS, so it must not attempt copy
+    let mut vp9 = hevc8_dts.clone();
+    vp9.vcodec = "vp9".into();
+    vp9.width = 1280;
+    assert!(!hls::video_copy_ok(
+        &vp9,
+        &cfg,
+        "videoCodecs=h264&videoCodecs=vp9&maxWidth=1280"
+    ));
+
+    // 4. Master playlist EXT-X-STREAM-INF strings
+    let inf_dv81 =
+        hls::master_stream_inf(&cfg, &mk_dv(8, 1, false), "stripDoVi=1&audioCodecs=eac3");
+    assert!(
+        inf_dv81.contains("CODECS=\"hvc1.2.4.L150.B0,ec-3\""),
+        "got: {}",
+        inf_dv81
+    );
+    assert!(inf_dv81.contains("VIDEO-RANGE=PQ"), "got: {}", inf_dv81);
+    assert!(
+        inf_dv81.contains("RESOLUTION=3840x2160"),
+        "got: {}",
+        inf_dv81
+    );
+
+    let inf_dv84 = hls::master_stream_inf(&cfg, &mk_dv(8, 4, false), "stripDoVi=1&audioCodecs=aac");
+    assert!(inf_dv84.contains("VIDEO-RANGE=HLG"), "got: {}", inf_dv84);
+    assert!(inf_dv84.contains("mp4a.40.2"), "got: {}", inf_dv84);
+
+    let inf_transcode = hls::master_stream_inf(&cfg, &hevc8_dts, "maxWidth=1280");
+    assert!(
+        inf_transcode.contains("CODECS=\"avc1.64001f,mp4a.40.2\""),
+        "got: {}",
+        inf_transcode
+    );
+    assert!(
+        inf_transcode.contains("VIDEO-RANGE=SDR"),
+        "got: {}",
+        inf_transcode
+    );
+}
+
+#[tokio::test]
+async fn test_hlsv2_capacity_probe_reuse_and_dv5_refusal() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("stremio-rs-hls-feat-{}", util::random_token()));
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let count_file = dir.join("probe_count");
+
+    // Fake ffprobe that increments count_file and emits DV 8.1 or DV 5 based on URL token/env
+    let fake_probe = format!(
+        r#"#!/bin/sh
+echo x >> "{}"
+case "$*" in
+  */*) ;;
+esac
+if [ -f "{}" ]; then
+  cat "{}"
+else
+  cat <<'JSON'
+{{"streams":[{{"index":0,"codec_type":"video","codec_name":"hevc","profile":"Main 10","level":150,"width":3840,"height":2160,"pix_fmt":"yuv420p10le","color_transfer":"smpte2084","bit_rate":"18000000","side_data_list":[{{"side_data_type":"DOVI configuration record","dv_profile":8,"dv_level":6,"dv_bl_signal_compatibility_id":1,"el_present_flag":0}}]}},{{"index":1,"codec_type":"audio","codec_name":"eac3","channels":6,"bit_rate":"640000"}}],"format":{{"format_name":"matroska","duration":"60.0","bit_rate":"18640000"}}}}
+JSON
+fi
+"#,
+        count_file.display(),
+        dir.join("probe_override.json").display(),
+        dir.join("probe_override.json").display(),
+    );
+    let fake_ffmpeg = r#"#!/bin/sh
+out=""
+for a in "$@"; do out="$a"; done
+d=$(dirname "$out")
+printf 'TS' > "$d/seg0.ts"
+sleep 30
+"#;
+    for (name, body) in [("ffprobe", fake_probe), ("ffmpeg", fake_ffmpeg.to_string())] {
+        let p = bin.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let (base, app, tmp) = spawn_test_server_with(|cfg| {
+        cfg.ffprobe = bin.join("ffprobe").to_string_lossy().into_owned();
+        cfg.ffmpeg = bin.join("ffmpeg").to_string_lossy().into_owned();
+        cfg.max_transcodes = 1;
+        cfg.encoder = "libx264".into();
+        cfg.segment_cache_max = 0;
+    })
+    .await;
+    let http = reqwest::Client::new();
+    let media_url = format!("{}/samples/hevc.mkv", base);
+    let enc = url::form_urlencoded::byte_serialize(media_url.as_bytes()).collect::<String>();
+
+    // 1. /hlsv2/probe populates raw probe cache and exposes dvProfile + dvBlCompatId
+    let pr: serde_json::Value = http
+        .get(format!("{}/hlsv2/probe?mediaURL={}", base, enc))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pr["streams"][0]["isDoVi"], true);
+    assert_eq!(pr["streams"][0]["dvProfile"], 8);
+    assert_eq!(pr["streams"][0]["dvBlCompatId"], 1);
+    assert_eq!(pr["streams"][0]["isHdr"], true);
+
+    // 2. /hlsv2/dvjob/master.m3u8 reuses cached probe (ffprobe still called only once!)
+    let m = http
+        .get(format!(
+            "{}/hlsv2/dvjob/master.m3u8?mediaURL={}&stripDoVi=1&audioCodecs=eac3",
+            base, enc
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(m.status(), 200);
+    let master_body = m.text().await.unwrap();
+    assert!(
+        master_body.contains("CODECS=\"hvc1.2.4.L150.B0,ec-3\""),
+        "master: {}",
+        master_body
+    );
+    assert!(
+        master_body.contains("VIDEO-RANGE=PQ"),
+        "master: {}",
+        master_body
+    );
+    assert!(
+        master_body.contains("BANDWIDTH=18640000"),
+        "master: {}",
+        master_body
+    );
+
+    let probe_calls = std::fs::read_to_string(&count_file)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(
+        probe_calls, 1,
+        "start_job_for must reuse probe cached by /hlsv2/probe"
+    );
+
+    // 3. Capacity limit enforced on /hlsv2 routes (max_transcodes = 1)
+    let over = http
+        .get(format!(
+            "{}/hlsv2/secondjob/master.m3u8?mediaURL={}",
+            base, enc
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over.status(), 503);
+
+    let over_media = http
+        .get(format!(
+            "{}/hlsv2/thirdjob/video0.m3u8?mediaURL={}",
+            base, enc
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_media.status(), 503);
+
+    // Free slot
+    hls::kill_all_jobs(&app, "test").await;
+
+    // 4. DV Profile 5 refused with 422
+    std::fs::write(
+        dir.join("probe_override.json"),
+        r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","profile":"Main 10","level":150,"width":3840,"height":2160,"pix_fmt":"yuv420p10le","side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":5,"dv_bl_signal_compatibility_id":0,"el_present_flag":0}]},{"index":1,"codec_type":"audio","codec_name":"eac3","channels":6}],"format":{"format_name":"matroska","duration":"60.0"}}"#,
+    )
+    .unwrap();
+    let media_url_p5 = format!("{}/samples/hevc.mkv?p5=1", base);
+    let enc_p5 = url::form_urlencoded::byte_serialize(media_url_p5.as_bytes()).collect::<String>();
+    let p5_resp = http
+        .get(format!(
+            "{}/hlsv2/dvp5/master.m3u8?mediaURL={}&stripDoVi=1",
+            base, enc_p5
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p5_resp.status(), 422);
+    let p5_body = p5_resp.text().await.unwrap();
+    assert!(p5_body.contains("Profile 5"), "p5 body: {}", p5_body);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

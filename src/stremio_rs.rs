@@ -7,6 +7,7 @@
 //!   Subtitles & subtitle auto-sync signatures, yt-dlp, Proxy, and Local add-on.
 
 mod archives;
+mod bif;
 mod casting;
 mod castv2;
 mod config;
@@ -60,6 +61,7 @@ pub struct App {
     pub seg_cache: hls::segcache::SegCache,
     pub tls: Arc<tls::TlsManager>,
     pub monitor: monitor::Monitor,
+    pub bif: Arc<bif::BifManager>,
 }
 
 pub type Shared = Arc<App>;
@@ -95,6 +97,8 @@ fn build_router(app: Shared) -> Router {
         .route("/heartbeat", get(settings::heartbeat))
         .route("/probe", get(hls::routes::hlsv2_probe))
         .route("/thumb.jpg", get(extras::thumb_query))
+        .route("/bif/check", get(bif::bif_check))
+        .route("/bif/:key", get(bif::bif_serve).head(bif::bif_serve))
         .route("/subtitles.vtt", get(routes::subtitles_vtt))
         .route("/subtitles.srt", get(routes::subtitles_srt))
         .route("/subtitlesTracks", get(routes::subtitles_tracks))
@@ -412,6 +416,7 @@ async fn main() {
 
     let app: Shared = Arc::new(App {
         monitor: crate::monitor::Monitor::new(&cfg),
+        bif: crate::bif::BifManager::new(&cfg.cache, cfg.bif_cache_max, cfg.bif_interval_secs),
         cfg: cfg.clone(),
         jobs: Mutex::new(HashMap::new()),
         tokens: Mutex::new(HashMap::new()),

@@ -43,6 +43,8 @@ pub(crate) async fn spawn_test_server_with(
         metrics: true,
         segment_cache_max: 0,
         segment_cache_ttl: std::time::Duration::from_secs(86400),
+        bif_cache_max: 512 * 1024 * 1024,
+        bif_interval_secs: 20,
     };
     f(&mut cfg);
     let client = reqwest::Client::builder()
@@ -54,6 +56,7 @@ pub(crate) async fn spawn_test_server_with(
     let cache_ttl = cfg.segment_cache_ttl;
     let app: Shared = Arc::new(App {
         monitor: crate::monitor::Monitor::new(&cfg),
+        bif: crate::bif::BifManager::new(&cfg.cache, cfg.bif_cache_max, cfg.bif_interval_secs),
         cfg,
         jobs: Mutex::new(HashMap::new()),
         tokens: Mutex::new(HashMap::new()),

@@ -1168,6 +1168,8 @@ mod tls_integration_tests {
             metrics: true,
             segment_cache_max: 0,
             segment_cache_ttl: Duration::from_secs(86400),
+            bif_cache_max: 512 * 1024 * 1024,
+            bif_interval_secs: 20,
         };
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1175,6 +1177,7 @@ mod tls_integration_tests {
             .unwrap();
         Arc::new(crate::App {
             monitor: crate::monitor::Monitor::new(&cfg),
+            bif: crate::bif::BifManager::new(&cfg.cache, cfg.bif_cache_max, cfg.bif_interval_secs),
             cfg,
             jobs: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             tokens: tokio::sync::Mutex::new(std::collections::HashMap::new()),

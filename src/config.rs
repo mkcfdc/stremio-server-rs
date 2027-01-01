@@ -173,6 +173,10 @@ pub struct Config {
     pub segment_cache_ttl: std::time::Duration,
     /// Serve /status and /metrics.
     pub metrics: bool,
+    /// BIF thumbnail cache size cap in bytes; 0 disables BIF generation.
+    pub bif_cache_max: u64,
+    /// Interval between BIF scrub thumbnails in seconds (10..=30).
+    pub bif_interval_secs: u64,
 }
 
 impl Config {
@@ -248,6 +252,15 @@ impl Config {
                 "24h",
             ))
             .unwrap_or(std::time::Duration::from_secs(86400)),
+            bif_cache_max: crate::hls::segcache::parse_size(&env_or(
+                "STREMIO_RS_BIF_CACHE_MAX",
+                "512M",
+            ))
+            .unwrap_or(512 * 1024 * 1024),
+            bif_interval_secs: env_or("STREMIO_RS_BIF_INTERVAL_SECS", "30")
+                .parse::<u64>()
+                .unwrap_or(20)
+                .clamp(10, 30),
         }
     }
 }

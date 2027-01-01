@@ -131,6 +131,10 @@ fn build_router(app: Shared) -> Router {
         .route("/casting/convert", get(casting::casting_transcode))
         .route("/casting/:devID", get(casting::casting_device))
         .route("/casting/:devID/player", any(casting::casting_player))
+        .route(
+            "/roku/send",
+            axum::routing::get(casting::roku_send).post(casting::roku_send),
+        )
         .route("/get-https", get(tls::get_https))
         .route("/hwaccel-profiler", get(routes::hwaccel_profiler))
         .route("/proxy", get(proxy::proxy_query).head(proxy::proxy_query))

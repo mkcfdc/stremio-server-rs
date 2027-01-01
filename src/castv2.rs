@@ -23,6 +23,17 @@ pub const NS_CONNECTION: &str = "urn:x-cast:com.google.cast.tp.connection";
 pub const NS_HEARTBEAT: &str = "urn:x-cast:com.google.cast.tp.heartbeat";
 pub const NS_RECEIVER: &str = "urn:x-cast:com.google.cast.receiver";
 pub const NS_MEDIA: &str = "urn:x-cast:com.google.cast.media";
+fn subtitle_track(sub: &str) -> Value {
+    json!({
+        "trackId": 1,
+        "type": "TEXT",
+        "trackContentId": sub,
+        "trackContentType": "text/vtt",
+        "name": "Subtitles",
+        "subtype": "SUBTITLES"
+    })
+}
+
 pub const DEFAULT_MEDIA_RECEIVER_APP_ID: &str = "CC1AD845";
 const SENDER_ID: &str = "sender-0";
 const RECEIVER_ID: &str = "receiver-0";
@@ -406,11 +417,17 @@ impl CastV2Conn {
         .await
     }
 
-    pub async fn launch_and_load(
+    /// Launch (or reuse) the Default Media Receiver and LOAD `media_url`.
+    /// `start_secs` is the start position in seconds. With `hls`, the receiver is told
+    /// the stream is HLS (`hlsSegmentFormat`/`hlsVideoSegmentFormat` TS).
+    /// Waits for MEDIA_STATUS or LOAD_FAILED so a refused load is reported as an error.
+    pub async fn launch_and_load_at(
         &mut self,
         media_url: &str,
         content_type: &str,
         subtitles_url: Option<&str>,
+        start_secs: f64,
+        hls: bool,
     ) -> Result<CastStatusSnapshot, String> {
         let rid = next_req_id();
         self.send_json(
@@ -450,15 +467,14 @@ impl CastV2Conn {
             "streamType": "BUFFERED",
             "contentType": content_type
         });
+        if hls {
+            media["hlsSegmentFormat"] = json!("ts");
+            media["hlsVideoSegmentFormat"] = json!("mpeg2_ts");
+        }
+        let mut active = json!([]);
         if let Some(sub) = subtitles_url {
-            media["tracks"] = json!([{
-                "trackId": 1,
-                "type": "TEXT",
-                "trackContentId": sub,
-                "trackContentType": "text/vtt",
-                "name": "Subtitles",
-                "subtype": "SUBTITLES"
-            }]);
+            media["tracks"] = json!([subtitle_track(sub)]);
+            active = json!([1]);
         }
         let load_rid = next_req_id();
         self.send_json(
@@ -468,12 +484,78 @@ impl CastV2Conn {
                 "type": "LOAD",
                 "requestId": load_rid,
                 "autoplay": true,
-                "currentTime": 0,
+                "currentTime": start_secs.max(0.0),
+                "activeTrackIds": active,
                 "media": media
             }),
         )
         .await?;
+        self.wait_media_reply(load_rid, &mut snap).await?;
         Ok(snap)
+    }
+
+    /// Wait for the MEDIA_STATUS answering `rid`, or fail on LOAD_FAILED / errors.
+    async fn wait_media_reply(
+        &mut self,
+        _rid: u64,
+        snap: &mut CastStatusSnapshot,
+    ) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let msg = self.recv_msg(rem).await?;
+            if msg.namespace != NS_MEDIA {
+                continue;
+            }
+            let Some(v) = msg.json_payload() else {
+                continue;
+            };
+            let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            match ty {
+                "LOAD_FAILED" | "LOAD_CANCELLED" | "INVALID_REQUEST" | "INVALID_PLAYER_STATE" => {
+                    let reason = v
+                        .get("detailedErrorCode")
+                        .map(|c| c.to_string())
+                        .unwrap_or_default();
+                    return Err(format!("Chromecast refused the media ({ty} {reason})"));
+                }
+                "MEDIA_STATUS" => {
+                    merge_media_status(snap, &v);
+                    let idle_error = v
+                        .get("status")
+                        .and_then(|s| s.as_array())
+                        .and_then(|a| a.first())
+                        .map(|st| {
+                            st.get("playerState").and_then(|p| p.as_str()) == Some("IDLE")
+                                && st.get("idleReason").and_then(|p| p.as_str()) == Some("ERROR")
+                        })
+                        .unwrap_or(false);
+                    if idle_error {
+                        return Err("Chromecast could not play the media".into());
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        Err("castv2 LOAD timeout".into())
+    }
+
+    /// Replace the subtitle tracks of the current media (used when subtitles are
+    /// chosen after playback started). Reloads at the current position.
+    pub async fn set_subtitles(
+        &mut self,
+        media_url: &str,
+        content_type: &str,
+        subtitles_url: Option<&str>,
+        hls: bool,
+        fallback_secs: f64,
+    ) -> Result<(), String> {
+        let cur = self.get_full_status().await?;
+        let pos = cur.current_time.unwrap_or(fallback_secs);
+        self.launch_and_load_at(media_url, content_type, subtitles_url, pos, hls)
+            .await
+            .map(|_| ())
     }
 
     pub async fn media_cmd(

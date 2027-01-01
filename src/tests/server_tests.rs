@@ -270,10 +270,12 @@ async fn test_casting_discovery_parsers_and_player_routes() {
             .json()
             .await
             .unwrap();
-    assert_eq!(st["state"], 3);
-    assert_eq!(st["volume"], 75);
-    assert_eq!(st["time"], 12.5);
-    assert_eq!(st["paused"], false);
+    // The mock Chromecast is unreachable, so the failure must be reported as {error},
+    // which stremio-core treats as a failed cast (previously it claimed success).
+    assert!(
+        st["error"].as_str().unwrap_or("").contains("Chromecast"),
+        "{st}"
+    );
 
     let st2: serde_json::Value = http
         .get(format!("{}/casting/cc-1/player?paused=true", base))
@@ -283,8 +285,7 @@ async fn test_casting_discovery_parsers_and_player_routes() {
         .json()
         .await
         .unwrap();
-    assert_eq!(st2["paused"], true);
-    assert_eq!(st2["state"], 4);
+    assert!(st2["error"].is_string(), "{st2}");
 
     let st3: serde_json::Value = http
         .get(format!("{}/casting/cc-1/player?stop=1", base))
@@ -294,7 +295,7 @@ async fn test_casting_discovery_parsers_and_player_routes() {
         .json()
         .await
         .unwrap();
-    assert_eq!(st3["state"], 5);
+    assert!(st3["error"].is_string(), "{st3}");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

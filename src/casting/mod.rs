@@ -5,6 +5,7 @@
 
 mod discovery;
 mod player;
+mod static_devices;
 
 use crate::Shared;
 use axum::{
@@ -22,7 +23,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 
 pub use discovery::{extract_ssdp_location, parse_mdns_chromecast, parse_upnp_description};
-pub use player::{casting_player, casting_transcode};
+pub use player::{casting_player, casting_transcode, roku_send};
 
 #[derive(Clone, Debug)]
 pub struct CastDevice {
@@ -69,6 +70,8 @@ pub struct MediaStatus {
     pub subtitles_src: Option<String>,
     pub subtitles_delay: f64,
     pub subtitles_size: u64,
+    /// Playable URL last handed to a Chromecast (HLS through this server).
+    pub cast_url: Option<String>,
 }
 
 impl Default for MediaStatus {
@@ -85,6 +88,7 @@ impl Default for MediaStatus {
             subtitles_src: None,
             subtitles_delay: 0.0,
             subtitles_size: 2,
+            cast_url: None,
         }
     }
 }
@@ -123,6 +127,18 @@ impl CastingManager {
     }
 
     pub fn spawn_discovery(self: &Arc<Self>) {
+        // Fixed device list (CAST_DEVICES), probed by unicast. Works on bridge networks.
+        let mgr_static = self.clone();
+        tokio::spawn(async move {
+            loop {
+                mgr_static.probe_static().await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        // Multicast discovery is opt-in: it only works with host networking.
+        if crate::config::env_or("CASTING_MULTICAST", "0") != "1" {
+            return;
+        }
         let mgr_mdns = self.clone();
         tokio::spawn(async move {
             loop {
@@ -137,6 +153,43 @@ impl CastingManager {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// DLNA SOAP call that reports HTTP errors and UPnP faults.
+    pub(crate) async fn dlna(
+        &self,
+        control_url: &str,
+        service: &str,
+        action: &str,
+        body_inner: &str,
+    ) -> Result<String, String> {
+        let envelope = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{service}">{body_inner}</u:{action}></s:Body></s:Envelope>"#
+        );
+        let resp = self
+            .http
+            .post(control_url)
+            .timeout(Duration::from_secs(5))
+            .header("Content-Type", r#"text/xml; charset="utf-8""#)
+            .header("SOAPACTION", format!(r#""{}#{}""#, service, action))
+            .body(envelope)
+            .send()
+            .await
+            .map_err(|e| format!("DLNA {} failed: {}", action, e.without_url()))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() || text.contains("<errorCode>") {
+            return Err(format!(
+                "DLNA {} refused (HTTP {})",
+                action,
+                status.as_u16()
+            ));
+        }
+        Ok(text)
     }
 
     /// Build a DNS PTR query packet for _googlecast._tcp.local
@@ -239,30 +292,6 @@ impl CastingManager {
             }
         }
         Ok(())
-    }
-
-    pub(super) async fn send_dlna_soap(
-        &self,
-        control_url: &str,
-        service: &str,
-        action: &str,
-        body_inner: &str,
-    ) -> Result<String, String> {
-        let envelope = format!(
-            r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{service}">{body_inner}</u:{action}></s:Body></s:Envelope>"#
-        );
-        let resp = self
-            .http
-            .post(control_url)
-            .timeout(Duration::from_secs(5))
-            .header("Content-Type", r#"text/xml; charset="utf-8""#)
-            .header("SOAPACTION", format!(r#""{}#{}""#, service, action))
-            .body(envelope)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let text = resp.text().await.unwrap_or_default();
-        Ok(text)
     }
 }
 

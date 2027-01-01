@@ -34,7 +34,8 @@ pub async fn torrent_two_seg(
                 return t.handle_remove(&ih).await;
             }
             if let Ok(idx) = seg.parse::<usize>() {
-                return t.handle_stream(&ih, idx, method, &headers).await;
+                let q = uri.query().unwrap_or("");
+                return t.handle_stream(&ih, idx, method, &headers, q).await;
             }
         }
     }
@@ -123,7 +124,7 @@ pub async fn torrent_three_seg(
             if third == "stats.json" {
                 return t.handle_stats_one(&ih, Some(idx));
             }
-            return t.handle_stream(&ih, idx, method, &headers).await;
+            return t.handle_stream(&ih, idx, method, &headers, qs).await;
         }
     }
     fallback(State(app), method, uri, headers, body.into()).await

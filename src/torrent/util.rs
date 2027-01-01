@@ -142,6 +142,48 @@ pub(super) fn url_encode_tracker(t: &str) -> String {
     out
 }
 
+/// Extract percent-decoded `tr=` tracker URLs from a raw HTTP query string.
+pub(super) fn extract_query_trackers(query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "tr" && !v.is_empty() {
+                let decoded = crate::util::percent_decode(v);
+                let cleaned = decoded.strip_prefix("tracker:").unwrap_or(&decoded);
+                if cleaned.starts_with("udp://")
+                    || cleaned.starts_with("http://")
+                    || cleaned.starts_with("https://")
+                {
+                    out.push(cleaned.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decide whether actual read progress should trigger next-episode prefetch.
+///
+/// Requires actual bytes read past `threshold` (85%) of the file, while ignoring
+/// tiny container-index tail probes (e.g. MKV Cues / MP4 moov reads at >=98%).
+pub(super) fn should_trigger_prefetch(
+    start: u64,
+    pos: u64,
+    total: u64,
+    bytes_read: u64,
+    threshold: f64,
+) -> bool {
+    if total == 0 || bytes_read == 0 {
+        return false;
+    }
+    let progress = pos as f64 / total as f64;
+    if progress < threshold {
+        return false;
+    }
+    let start_ratio = start as f64 / total as f64;
+    start_ratio < 0.98 || bytes_read >= 512 * 1024
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +202,52 @@ mod tests {
         assert_eq!(next_media_file(&files, 4), Some(0)); // E03 -> E10
         assert_eq!(next_media_file(&files, 0), None); // E10 -> None
         assert_eq!(next_media_file(&files, 3), None); // non-media -> None
+    }
+
+    #[test]
+    fn extract_query_trackers_decodes_and_filters() {
+        let q = "tr=udp%3A%2F%2Ftracker.example.com%3A1337%2Fannounce&foo=bar&tr=tracker%3Ahttps%3A%2F%2Ftr.example%2Fann&tr=ftp%3A%2F%2Fbad";
+        let trs = extract_query_trackers(q);
+        assert_eq!(
+            trs,
+            vec![
+                "udp://tracker.example.com:1337/announce".to_string(),
+                "https://tr.example/ann".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn prefetch_trigger_uses_actual_read_position_not_range_end() {
+        let total = 100 * 1024 * 1024; // 100 MiB
+                                       // Open-ended bytes=0- at start: only 64 KiB read -> must NOT trigger
+        assert!(!should_trigger_prefetch(
+            0,
+            64 * 1024,
+            total,
+            64 * 1024,
+            0.85
+        ));
+        // Tail probe for MKV cues / MP4 moov at 99.9% reading 64 KiB -> must NOT trigger
+        let tail_start = total - 64 * 1024;
+        assert!(!should_trigger_prefetch(
+            tail_start,
+            total,
+            total,
+            64 * 1024,
+            0.85
+        ));
+        // Playback actually reaches 85% -> triggers
+        let at_85 = (total as f64 * 0.85) as u64;
+        assert!(should_trigger_prefetch(0, at_85, total, at_85, 0.85));
+        // Seek to 88% and read a chunk -> triggers
+        let at_88 = (total as f64 * 0.88) as u64;
+        assert!(should_trigger_prefetch(
+            at_88,
+            at_88 + 65_536,
+            total,
+            65_536,
+            0.85
+        ));
     }
 }

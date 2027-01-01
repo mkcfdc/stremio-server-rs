@@ -953,6 +953,9 @@ pub async fn reaper(app: Shared) {
         // Every ~5 minutes, evict idle archive/nzb/ftp entries & stale tokens
         if cycle % 4 == 0 {
             app.seg_cache.sweep().await;
+            if let Some(ref t) = app.torrents {
+                let _ = t.pause_idle_torrents().await;
+            }
         }
         if cycle % 20 == 0 {
             app.archives.evict_idle(&app.cfg.cache).await;

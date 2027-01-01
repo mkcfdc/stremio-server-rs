@@ -5,10 +5,13 @@
 //!   - GET/HEAD /:ih/:idx  and  /:ih/:idx/:fileName
 //!   - GET /:ih/stats.json  and  /:ih/:idx/stats.json
 //!   - GET/POST /:ih/remove  and  /removeAll
-//!   - Active-file-only piece focus + 32 MiB read-ahead + >85% next-episode 20 MiB prefetch.
+//!   - Stream-window-only piece downloads + head/tail prewarm + >85% read next-episode prefetch.
 
 mod stream;
 mod util;
+
+#[cfg(test)]
+mod tests;
 
 use axum::{
     http::StatusCode,
@@ -17,15 +20,17 @@ use axum::{
 };
 use base64::Engine;
 use librqbit::{
-    api::TorrentIdOrHash, AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions,
+    api::TorrentIdOrHash, dht::DhtPersistenceConfig, limits::LimitsConfig, AddTorrent,
+    AddTorrentOptions, DhtSessionConfig, ManagedTorrent, Session, SessionOptions,
 };
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-use util::url_encode_tracker;
+use util::{extract_query_trackers, url_encode_tracker};
 pub use util::{is_info_hash, is_subtitle_name};
 
 pub(super) const DEFAULT_TRACKERS: &[&str] = &[
@@ -36,6 +41,8 @@ pub(super) const DEFAULT_TRACKERS: &[&str] = &[
     "udp://exodus.desync.com:6969/announce",
     "udp://tracker.qu.ax:6969/announce",
 ];
+
+const DEFAULT_TORRENT_IDLE_SEC: u64 = 300;
 
 #[derive(Clone, Debug)]
 pub struct TorrentSettings {
@@ -85,20 +92,61 @@ impl TorrentSettings {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct TorrentMetrics {
+    pub metadata_ms: Option<u64>,
+    pub first_byte_ms: Option<u64>,
+    pub last_read_offset: HashMap<usize, u64>,
+}
+
+fn parse_env_u32_nz(name: &str) -> Option<NonZeroU32> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .and_then(NonZeroU32::new)
+}
+
+fn parse_idle_timeout() -> Duration {
+    let sec = std::env::var("STREMIO_RS_TORRENT_IDLE_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_TORRENT_IDLE_SEC)
+        .clamp(5, 86_400);
+    Duration::from_secs(sec)
+}
+
 pub struct TorrentEngine {
-    session: Arc<Session>,
+    pub(super) session: Arc<Session>,
     settings: Mutex<TorrentSettings>,
-    last_used: Mutex<HashMap<String, Instant>>,
-    active_files: Mutex<HashMap<String, HashSet<usize>>>,
-    prefetched: Mutex<HashSet<(String, usize)>>,
+    idle_timeout: Duration,
+    pub(super) last_used: Arc<StdMutex<HashMap<String, Instant>>>,
+    pub(super) active_streams: Arc<StdMutex<HashMap<String, usize>>>,
+    pub(super) metrics: Arc<StdMutex<HashMap<String, TorrentMetrics>>>,
+    pub(super) active_files: Arc<Mutex<HashMap<String, HashSet<usize>>>>,
+    pub(super) prefetched: Arc<Mutex<HashSet<(String, usize)>>>,
+    pub(super) tail_prefetched: Arc<Mutex<HashSet<(String, usize)>>>,
 }
 
 impl TorrentEngine {
     pub async fn new(dir: PathBuf, initial: TorrentSettings) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(&dir);
+        let dht_file = dir.join("dht.json");
+        let ratelimits = LimitsConfig {
+            download_bps: parse_env_u32_nz("STREMIO_RS_TORRENT_DL_LIMIT"),
+            upload_bps: parse_env_u32_nz("STREMIO_RS_TORRENT_UL_LIMIT"),
+        };
         let opts = SessionOptions {
             persistence: None,
             fastresume: false,
+            stream_only: true,
+            ratelimits,
+            dht: Some(DhtSessionConfig {
+                persistence: Some(DhtPersistenceConfig {
+                    config_filename: Some(dht_file),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
             ..SessionOptions::default()
         };
         let session = Session::new_with_opts(dir, opts)
@@ -107,9 +155,13 @@ impl TorrentEngine {
         Ok(Self {
             session,
             settings: Mutex::new(initial),
-            last_used: Mutex::new(HashMap::new()),
-            active_files: Mutex::new(HashMap::new()),
-            prefetched: Mutex::new(HashSet::new()),
+            idle_timeout: parse_idle_timeout(),
+            last_used: Arc::new(StdMutex::new(HashMap::new())),
+            active_streams: Arc::new(StdMutex::new(HashMap::new())),
+            metrics: Arc::new(StdMutex::new(HashMap::new())),
+            active_files: Arc::new(Mutex::new(HashMap::new())),
+            prefetched: Arc::new(Mutex::new(HashSet::new())),
+            tail_prefetched: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -124,14 +176,41 @@ impl TorrentEngine {
         self.settings.lock().await.clone()
     }
 
-    pub(super) async fn touch(&self, ih: &str) {
-        self.last_used
-            .lock()
-            .await
-            .insert(ih.to_ascii_lowercase(), Instant::now());
+    pub(super) fn touch(&self, ih: &str) {
+        if let Ok(mut g) = self.last_used.lock() {
+            g.insert(ih.to_ascii_lowercase(), Instant::now());
+        }
     }
 
-    /// Evict least-recently-used torrents when total cached bytes exceed settings.cache_size.
+    pub(super) fn active_stream_count(&self, ih: &str) -> usize {
+        let low = ih.to_ascii_lowercase();
+        self.active_streams
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&low).copied())
+            .unwrap_or(0)
+    }
+
+    pub(super) fn record_metadata_ms(&self, ih: &str, ms: u64) {
+        if let Ok(mut g) = self.metrics.lock() {
+            g.entry(ih.to_ascii_lowercase()).or_default().metadata_ms = Some(ms);
+        }
+    }
+
+    async fn clear_torrent_bookkeeping(&self, low: &str) {
+        if let Ok(mut g) = self.last_used.lock() {
+            g.remove(low);
+        }
+        if let Ok(mut g) = self.metrics.lock() {
+            g.remove(low);
+        }
+        self.active_files.lock().await.remove(low);
+        self.prefetched.lock().await.retain(|(h, _)| h != low);
+        self.tail_prefetched.lock().await.retain(|(h, _)| h != low);
+    }
+
+    /// Evict least-recently-used idle torrents when total cached bytes exceed settings.cache_size.
+    /// Torrents with active HTTP streams are never evicted.
     pub async fn enforce_cache_limit(&self, keep_ih: Option<&str>) {
         let limit = self.settings.lock().await.cache_size;
         if limit == 0 {
@@ -150,10 +229,16 @@ impl TorrentEngine {
         if total <= limit {
             return;
         }
-        let lu = self.last_used.lock().await.clone();
+        let lu = self.last_used.lock().map(|g| g.clone()).unwrap_or_default();
+        let active = self
+            .active_streams
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let mut candidates: Vec<(String, u64, Instant)> = items
             .into_iter()
             .filter(|(ih, _)| keep_ih.map(|k| !k.eq_ignore_ascii_case(ih)).unwrap_or(true))
+            .filter(|(ih, _)| active.get(ih).copied().unwrap_or(0) == 0)
             .map(|(ih, b)| {
                 let ts = lu.get(&ih).copied().unwrap_or_else(Instant::now);
                 (ih, b, ts)
@@ -167,10 +252,50 @@ impl TorrentEngine {
             if let Ok(id) = TorrentIdOrHash::parse(&ih) {
                 if self.session.delete(id, true).await.is_ok() {
                     total = total.saturating_sub(bytes);
-                    self.last_used.lock().await.remove(&ih);
+                    self.clear_torrent_bookkeeping(&ih).await;
                 }
             }
         }
+    }
+
+    /// Pause live torrents that have no active streams and have been idle past `idle_timeout`.
+    /// Cached files stay on disk and the torrent resumes automatically on the next request.
+    pub async fn pause_idle_torrents(&self) -> usize {
+        let now = Instant::now();
+        let lu = self.last_used.lock().map(|g| g.clone()).unwrap_or_default();
+        let active = self
+            .active_streams
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let to_pause: Vec<Arc<ManagedTorrent>> = self.session.with_torrents(|iter| {
+            iter.filter_map(|(_, h)| {
+                if h.is_paused() {
+                    return None;
+                }
+                let ih = h.info_hash().as_string().to_ascii_lowercase();
+                if active.get(&ih).copied().unwrap_or(0) > 0 || h.active_stream_count() > 0 {
+                    return None;
+                }
+                let idle_for = lu
+                    .get(&ih)
+                    .map(|t| now.saturating_duration_since(*t))
+                    .unwrap_or(self.idle_timeout);
+                if idle_for >= self.idle_timeout {
+                    Some(h.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+        });
+        let mut paused = 0usize;
+        for h in to_pause {
+            if self.session.pause(&h).await.is_ok() {
+                paused += 1;
+            }
+        }
+        paused
     }
 
     pub(super) fn find_handle(&self, info_hash: &str) -> Option<Arc<ManagedTorrent>> {
@@ -191,8 +316,19 @@ impl TorrentEngine {
         extra_trackers: &[String],
         only_files: Option<Vec<usize>>,
     ) -> Result<Arc<ManagedTorrent>, String> {
+        self.ensure_torrent_with_resume(info_hash, extra_trackers, only_files, true)
+            .await
+    }
+
+    pub(super) async fn ensure_torrent_with_resume(
+        &self,
+        info_hash: &str,
+        extra_trackers: &[String],
+        only_files: Option<Vec<usize>>,
+        resume_if_paused: bool,
+    ) -> Result<Arc<ManagedTorrent>, String> {
         let result = self
-            .ensure_torrent_inner(info_hash, extra_trackers, only_files)
+            .ensure_torrent_inner(info_hash, extra_trackers, only_files, resume_if_paused)
             .await;
         if result.is_err() {
             crate::monitor::torrent_error();
@@ -205,11 +341,15 @@ impl TorrentEngine {
         info_hash: &str,
         extra_trackers: &[String],
         only_files: Option<Vec<usize>>,
+        resume_if_paused: bool,
     ) -> Result<Arc<ManagedTorrent>, String> {
         let ih = info_hash.to_ascii_lowercase();
-        self.touch(&ih).await;
+        self.touch(&ih);
         if let Some(h) = self.find_handle(&ih) {
             let _ = tokio::time::timeout(Duration::from_secs(45), h.wait_until_initialized()).await;
+            if resume_if_paused && h.is_paused() {
+                let _ = self.session.unpause(&h).await;
+            }
             return Ok(h);
         }
         self.enforce_cache_limit(Some(&ih)).await;
@@ -233,6 +373,7 @@ impl TorrentEngine {
             only_files,
             ..Default::default()
         };
+        let started = Instant::now();
         let resp = self
             .session
             .add_torrent(AddTorrent::from_url(&magnet), Some(opts))
@@ -245,15 +386,18 @@ impl TorrentEngine {
             .await
             .map_err(|_| "metadata timeout".to_string())?
             .map_err(|e| format!("metadata init: {}", e))?;
+        self.record_metadata_ms(&ih, started.elapsed().as_millis() as u64);
         Ok(handle)
     }
 
     pub(super) fn torrent_stats_json(
+        &self,
         h: &ManagedTorrent,
         file_idx: Option<usize>,
     ) -> serde_json::Value {
         let st = h.stats();
         let ih = h.info_hash().as_string();
+        let ih_low = ih.to_ascii_lowercase();
         let name = h.name();
         let mut subtitles: Vec<serde_json::Value> = Vec::new();
         let files: Vec<serde_json::Value> = h
@@ -295,6 +439,13 @@ impl TorrentEngine {
             ),
             None => (0, 0, 0, 0),
         };
+        let active_streams = self.active_stream_count(&ih_low);
+        let m = self
+            .metrics
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&ih_low).cloned())
+            .unwrap_or_default();
         let mut obj = serde_json::json!({
             "infoHash": ih,
             "name": name,
@@ -309,7 +460,11 @@ impl TorrentEngine {
             "queued": 0,
             "unique": peers_live,
             "connectionTries": 0,
-            "swarmPaused": false,
+            "swarmPaused": h.is_paused(),
+            "paused": h.is_paused(),
+            "activeStreams": active_streams,
+            "metadataMs": m.metadata_ms,
+            "firstByteMs": m.first_byte_ms,
             "swarmConnections": peers_live,
             "swarmSize": peers_seen,
             "selections": [],
@@ -323,6 +478,8 @@ impl TorrentEngine {
             if let Some(f) = obj["files"].as_array().and_then(|a| a.get(idx)).cloned() {
                 let flen = f.get("length").and_then(|x| x.as_u64()).unwrap_or(0);
                 let fprog = st.file_progress.get(idx).copied().unwrap_or(0);
+                let last_off = m.last_read_offset.get(&idx).copied().unwrap_or(0);
+                let buffered = h.contiguous_buffered_bytes(idx, last_off);
                 obj["streamLen"] = serde_json::json!(flen);
                 obj["streamName"] = f.get("name").cloned().unwrap_or(serde_json::Value::Null);
                 obj["streamProgress"] = serde_json::json!(if flen > 0 {
@@ -330,6 +487,7 @@ impl TorrentEngine {
                 } else {
                     0.0
                 });
+                obj["bufferedBytes"] = serde_json::json!(buffered);
             }
         }
         obj
@@ -360,15 +518,9 @@ impl TorrentEngine {
                 }
             }
         }
-        for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "tr" && !v.is_empty() {
-                    trackers.push(v.to_string());
-                }
-            }
-        }
+        trackers.extend(extract_query_trackers(query));
         match self.ensure_torrent(info_hash, &trackers, only_files).await {
-            Ok(h) => Json(Self::torrent_stats_json(&h, None)).into_response(),
+            Ok(h) => Json(self.torrent_stats_json(&h, None)).into_response(),
             Err(e) => (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({"error": e})),
@@ -397,6 +549,7 @@ impl TorrentEngine {
                     .into_response();
             };
             self.enforce_cache_limit(None).await;
+            let started = Instant::now();
             let opts = AddTorrentOptions {
                 overwrite: true,
                 ..Default::default()
@@ -413,8 +566,10 @@ impl TorrentEngine {
                             h.wait_until_initialized(),
                         )
                         .await;
-                        self.touch(&h.info_hash().as_string()).await;
-                        return Json(Self::torrent_stats_json(&h, None)).into_response();
+                        let ih = h.info_hash().as_string();
+                        self.touch(&ih);
+                        self.record_metadata_ms(&ih, started.elapsed().as_millis() as u64);
+                        return Json(self.torrent_stats_json(&h, None)).into_response();
                     }
                     None => {
                         return (
@@ -439,6 +594,7 @@ impl TorrentEngine {
                 return self.handle_create(&src, body, query).await;
             }
             self.enforce_cache_limit(None).await;
+            let started = Instant::now();
             let opts = AddTorrentOptions {
                 overwrite: true,
                 ..Default::default()
@@ -455,8 +611,10 @@ impl TorrentEngine {
                             h.wait_until_initialized(),
                         )
                         .await;
-                        self.touch(&h.info_hash().as_string()).await;
-                        return Json(Self::torrent_stats_json(&h, None)).into_response();
+                        let ih = h.info_hash().as_string();
+                        self.touch(&ih);
+                        self.record_metadata_ms(&ih, started.elapsed().as_millis() as u64);
+                        return Json(self.torrent_stats_json(&h, None)).into_response();
                     }
                     None => {
                         return (
@@ -485,7 +643,7 @@ impl TorrentEngine {
 
     pub fn handle_stats_one(&self, info_hash: &str, file_idx: Option<usize>) -> Response {
         match self.find_handle(info_hash) {
-            Some(h) => Json(Self::torrent_stats_json(&h, file_idx)).into_response(),
+            Some(h) => Json(self.torrent_stats_json(&h, file_idx)).into_response(),
             None => (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({"error": "not found"})),
@@ -519,7 +677,7 @@ impl TorrentEngine {
             let mut map = serde_json::Map::new();
             for (_id, h) in iter {
                 let ih = h.info_hash().as_string();
-                map.insert(ih, Self::torrent_stats_json(h, None));
+                map.insert(ih, self.torrent_stats_json(h, None));
             }
             map
         })
@@ -527,9 +685,10 @@ impl TorrentEngine {
 
     pub async fn handle_remove(&self, info_hash: &str) -> Response {
         let low = info_hash.to_ascii_lowercase();
-        self.last_used.lock().await.remove(&low);
-        self.active_files.lock().await.remove(&low);
-        self.prefetched.lock().await.retain(|(h, _)| h != &low);
+        self.clear_torrent_bookkeeping(&low).await;
+        if let Ok(mut g) = self.active_streams.lock() {
+            g.remove(&low);
+        }
         match TorrentIdOrHash::parse(info_hash) {
             Ok(id) => match self.session.delete(id, true).await {
                 Ok(_) => Json(serde_json::json!({"success": true})).into_response(),
@@ -540,9 +699,18 @@ impl TorrentEngine {
     }
 
     pub async fn handle_remove_all(&self) -> Response {
-        self.last_used.lock().await.clear();
+        if let Ok(mut g) = self.last_used.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.active_streams.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.metrics.lock() {
+            g.clear();
+        }
         self.active_files.lock().await.clear();
         self.prefetched.lock().await.clear();
+        self.tail_prefetched.lock().await.clear();
         let hashes: Vec<String> = self
             .session
             .with_torrents(|iter| iter.map(|(_, h)| h.info_hash().as_string()).collect());

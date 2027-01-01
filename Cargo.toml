@@ -46,3 +46,6 @@ path = "src/stremio_rs.rs"
 
 [dev-dependencies]
 tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[patch.crates-io]
+librqbit = { git = "https://github.com/mkcfdc/rqbit", rev = "18da03b5199177bc3cd60559502395dd530a7ba1" }

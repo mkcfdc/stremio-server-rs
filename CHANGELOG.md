@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Torrent playback window (`stream_only`) via pinned [`mkcfdc/rqbit`](https://github.com/mkcfdc/rqbit) fork: peers download only pieces inside active stream lookahead windows, cutting idle/short-read bandwidth and disk usage.
+- One-shot tail-piece prefetch for video files so MP4 `moov` atoms and MKV `Cues` are ready for immediate suffix-range reads.
+- Automatic idle torrent pause (`STREMIO_RS_TORRENT_IDLE_SEC`, default 300s) with transparent resume on next stream request, continuous `last_used` updates during playback, and eviction protection while any stream is active.
+- Persistent DHT routing table stored under `<cache>/torrents/dht.json`.
+- Optional BitTorrent rate limits (`STREMIO_RS_TORRENT_DL_LIMIT`, `STREMIO_RS_TORRENT_UL_LIMIT`), `tr=` tracker query parameter forwarding on direct stream routes, and additional `/stats.json` telemetry (`paused`, `activeStreams`, `metadataMs`, `firstByteMs`, per-file `bufferedBytes`).
 - `POST /nzb/prewarm` stores the opening NZB segments in the disk cache for faster playback.
 - NZB availability checks sample 20 evenly spaced segments by default using pipelined STAT requests and stop at the first article missing on all providers.
 - Configurable NZB read-ahead: `STREMIO_RS_NZB_READAHEAD` (default 16 segments, previously a fixed 4) and `STREMIO_RS_NZB_READAHEAD_MB` (default 24 MiB). Each stream response prefetches upcoming segments in parallel and cancels outstanding prefetch work when the client closes or seeks.
@@ -18,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Persistent disk cache for converted HLS segments on `/hlsv2` and `/roku.m3u8`, bounded by `STREMIO_RS_SEGMENT_CACHE_MAX` (default 5 GiB, `0` disables) and `STREMIO_RS_SEGMENT_CACHE_TTL` (default 24 hours). Statistics are available at `/cache` and under `segmentCache` in `/stats.json`.
 
 ### Fixed
+- Patched `librqbit` stream-permit deadlock (port of `ikatson/rqbit` PR #777) where opening 8+ concurrent streams stalled indefinitely, and woke idle peers on stream open / piece-boundary seeks.
+- Fixed next-episode prefetch to track actual bytes read rather than the end of open-ended `Range: bytes=0-` requests or short container tail probes; direct streams and `HEAD` requests now select only the requested file, and `HEAD` no longer opens a torrent stream.
 - NZB disk segment cache now survives server restarts; previously startup deleted it before rebuilding the index.
 - NZB/Usenet streams are now included in the existing stream counters, byte totals and send rate. HTTP errors on NZB routes are also counted.
 

@@ -1,9 +1,10 @@
 FROM rust:1-alpine AS builder
-RUN apk add --no-cache musl-dev build-base cmake perl pkgconfig
+RUN apk add --no-cache musl-dev build-base cmake perl pkgconfig git
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/target,id=stremio-rs-target \
     set -eu; \
     arch="$(uname -m)"; \

@@ -13,7 +13,7 @@ The server reports `serverVersion` as `4.23.0-rs` in `GET /settings` so clients 
 ## Features
 
 - **Drop-in protocol compatibility** with streaming server v4.23.0: settings, heartbeat, stats, torrents, HLS conversion, subtitles, archives, FTP, Usenet (NZB), casting and the HTTP proxy. See [API-MAP.md](API-MAP.md).
-- **Native BitTorrent streaming** with [`librqbit`](https://github.com/ikatson/rqbit): only the file being played is downloaded, HTTP Range requests are supported, and the next video file in a torrent is prefetched once playback passes 85% of the current one.
+- **Native BitTorrent streaming** with a streaming-tuned [`librqbit`](https://github.com/mkcfdc/rqbit) fork: only the file being played is selected and downloaded inside an active playback lookahead window (`stream_only`), the last piece of video files is prefetched once at start for MP4 `moov`/MKV `Cues` headers, idle torrents pause automatically, DHT state persists in the cache volume, and the next video file is prefetched once actual playback passes 85%.
 - **HLS conversion** (`/hlsv2/*`): full-length VOD playlists with 2 s segments. Requesting a segment that is not encoded yet (a far seek) restarts ffmpeg at that point, so forward and backward seeks are fast.
 - **Roku route** (`/roku.m3u8`): a single muxed MPEG-TS HLS stream with a VOD playlist and the same instant seeking, for Roku clients that do not handle the separate audio and video renditions of `/hlsv2`.
 - **Hardware encoding** with VAAPI (AMD/Intel on Linux) and optional AMF (Windows, untested), with automatic fallback to libx264 if the hardware encoder fails or stalls.
@@ -216,6 +216,9 @@ The lockfile pins some crates so the project also builds with Rust 1.85.
 | `STREMIO_RS_NZB_READAHEAD_MB` | `24` | Estimated encoded size limit of one read-ahead window, capped at the L1 memory cache size |
 | `STREMIO_RS_METRICS` | `1` | Set `0` to disable the `/status` and `/metrics` monitoring endpoints |
 | `STREMIO_RS_TORRENTS` | `1` | Set `0` to disable the `librqbit` torrent engine |
+| `STREMIO_RS_TORRENT_IDLE_SEC` | `300` | Seconds of inactivity before an idle torrent is automatically paused (`0` disables; automatically unpaused on the next stream request) |
+| `STREMIO_RS_TORRENT_DL_LIMIT` | unset | Optional BitTorrent download rate limit in bytes/sec |
+| `STREMIO_RS_TORRENT_UL_LIMIT` | unset | Optional BitTorrent upload rate limit in bytes/sec |
 | `CASTING_DISABLED` | `0` | Set `1` to disable mDNS/SSDP casting discovery |
 | `STREMIO_RS_PROXY_POLICY` | `open` | Opt-in `/proxy` restriction: `open`, `block-private`, or `allowlist` |
 | `STREMIO_RS_PROXY_ALLOWLIST` | *(empty)* | Comma-separated allowed hostnames/suffixes when policy is `allowlist` |

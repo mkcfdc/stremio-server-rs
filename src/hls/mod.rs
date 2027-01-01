@@ -1454,6 +1454,9 @@ pub async fn reaper(app: Shared) {
             kill_job(&app, &id, "idle timeout").await;
         }
         // Every ~5 minutes, evict idle archive/nzb/ftp entries & stale tokens
+        if cycle % 2 == 0 {
+            app.nzb.pool.evict_idle().await;
+        }
         if cycle % 4 == 0 {
             app.seg_cache.sweep().await;
             if let Some(ref t) = app.torrents {

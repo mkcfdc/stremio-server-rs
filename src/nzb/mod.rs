@@ -96,6 +96,7 @@ pub struct NzbEntry {
     pub servers: Vec<NntpServerCfg>,
     pub file_metas: Arc<Mutex<HashMap<usize, Arc<NzbFileMeta>>>>,
     pub rar_archive: Arc<Mutex<Option<Arc<RarArchive>>>>,
+    pub preferred_provider: Arc<std::sync::atomic::AtomicUsize>,
     failures: Arc<std::sync::Mutex<HashMap<String, diag::Failure>>>,
     pub touched: Instant,
 }
@@ -107,6 +108,7 @@ impl NzbEntry {
             servers,
             file_metas: Arc::new(Mutex::new(HashMap::new())),
             rar_archive: Arc::new(Mutex::new(None)),
+            preferred_provider: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
             touched: Instant::now(),
         }
@@ -553,20 +555,25 @@ fn check_provider_pipeline(
     servers: Arc<Vec<NntpServerCfg>>,
     provider: usize,
     pending: Vec<(String, bool)>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
     tx: tokio::sync::mpsc::UnboundedSender<Option<bool>>,
 ) -> futures_util::future::BoxFuture<'static, ()> {
     Box::pin(async move {
-        if pending.is_empty() || provider >= servers.len() {
+        if pending.is_empty()
+            || provider >= servers.len()
+            || stop.load(std::sync::atomic::Ordering::Acquire)
+        {
             return;
         }
         let ids: Vec<String> = pending.iter().map(|(m, _)| m.clone()).collect();
         let (report_tx, mut report_rx) =
             tokio::sync::mpsc::unbounded_channel::<(usize, Result<bool, String>)>();
+        let stop_pipe = stop.clone();
         let pipeline = async {
             let mut report = |i, r| {
                 let _ = report_tx.send((i, r));
             };
-            pool.stat_pipeline(&servers[provider], &ids, &mut report)
+            pool.stat_pipeline_cancellable(&servers[provider], &ids, Some(&stop_pipe), &mut report)
                 .await;
             drop(report_tx);
         };
@@ -608,12 +615,13 @@ fn check_provider_pipeline(
                     }
                     current = report_rx.try_recv().ok();
                 }
-                if !next.is_empty() {
+                if !next.is_empty() && !stop.load(std::sync::atomic::Ordering::Acquire) {
                     backups.push(check_provider_pipeline(
                         pool.clone(),
                         servers.clone(),
                         provider + 1,
                         next,
+                        stop.clone(),
                         tx.clone(),
                     ));
                 }
@@ -642,15 +650,17 @@ async fn check_articles(
     let max_conns = servers.first().map(|s| s.max_conns).unwrap_or(1);
     let workers = check_workers(total, max_conns);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<bool>>();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut tasks = tokio::task::JoinSet::new();
     for w in 0..workers {
         let batch: Vec<String> = mids.iter().skip(w).step_by(workers).cloned().collect();
         let pool = pool.clone();
         let servers = servers.clone();
+        let stop = stop.clone();
         let tx = tx.clone();
         tasks.spawn(async move {
             let pending = batch.into_iter().map(|m| (m, false)).collect();
-            check_provider_pipeline(pool, servers, 0, pending, tx).await;
+            check_provider_pipeline(pool, servers, 0, pending, stop, tx).await;
         });
     }
     drop(tx);
@@ -678,9 +688,18 @@ async fn check_articles(
     if result.is_err() {
         c.timed_out = true;
     }
-    // Unfinished pipelines drop their connections, so no connection returns to
-    // the pool with unread responses.
-    tasks.abort_all();
+    // Signal workers to stop; let them briefly drain small in-flight STAT batches
+    // in the background so clean connections return to the pool instead of churning.
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    if !tasks.is_empty() {
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            tasks.abort_all();
+        });
+    }
     if c.missing == 0 {
         c.errors = total - c.present;
     }
@@ -958,7 +977,14 @@ async fn nzb_stream_inner(
                 .into_response();
         }
         if let Some(seg) = file.segments.first() {
-            match stream::fetch_first(&app, &entry.servers, &seg.message_id).await {
+            match stream::fetch_first(
+                &app,
+                &entry.servers,
+                &seg.message_id,
+                Some(&entry.preferred_provider),
+            )
+            .await
+            {
                 Ok(sig) => {
                     if sig.starts_with(b"Rar!\x1a\x07") {
                         archive_kind = Some("rar");
@@ -1010,7 +1036,14 @@ async fn nzb_stream_inner(
                     rar_vols.push(file.clone());
                 }
                 rar_vols.sort_by_key(|f| rar_volume_sort_key(&f.name));
-                match probe_rar_archive(&app, &entry.servers, rar_vols).await {
+                match probe_rar_archive(
+                    &app,
+                    &entry.servers,
+                    rar_vols,
+                    Some(&entry.preferred_provider),
+                )
+                .await
+                {
                     Ok(arc) => {
                         diag::selected();
                         *entry.rar_archive.lock().await = Some(arc.clone());
@@ -1029,8 +1062,9 @@ async fn nzb_stream_inner(
         let total = rar_arc.total_size;
         let app_c = app.clone();
         let servers_c = entry.servers.clone();
+        let aff_c = entry.preferred_provider.clone();
         return build_range_response(&method, &headers, total, ct, move |start, end| {
-            rar_arc.stream_range(app_c, servers_c, start, end)
+            rar_arc.stream_range(app_c, servers_c, start, end, aff_c)
         });
     }
 
@@ -1040,7 +1074,7 @@ async fn nzb_stream_inner(
         if let Some(m) = cached {
             m
         } else {
-            match probe_file(&app, &entry.servers, file).await {
+            match probe_file(&app, &entry.servers, file, Some(&entry.preferred_provider)).await {
                 Ok(m) => {
                     diag::selected();
                     entry.file_metas.lock().await.insert(file_idx, m.clone());
@@ -1056,7 +1090,8 @@ async fn nzb_stream_inner(
     let app_c = app.clone();
     let servers_c = entry.servers.clone();
     let file_c = file.clone();
+    let aff_c = entry.preferred_provider.clone();
     build_range_response(&method, &headers, total, ct, move |start, end| {
-        stream_file_range(app_c, servers_c, file_c, meta, start, end)
+        stream_file_range(app_c, servers_c, file_c, meta, start, end, aff_c)
     })
 }

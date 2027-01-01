@@ -212,7 +212,7 @@ The lockfile pins some crates so the project also builds with Rust 1.85.
 | `STREMIO_RS_NZB_CHECK_SAMPLES` | `20` | Default number of segments sampled by `/nzb/check` (1–100) |
 | `STREMIO_RS_NZB_PREWARM` | `true` | Enable `/nzb/prewarm`; set to `false` to disable |
 | `STREMIO_RS_NZB_PREWARM_MB` | `4` | Amount fetched by prewarming, in MiB (maximum 16; `0` disables) |
-| `STREMIO_RS_NZB_READAHEAD` | `16` | NZB segments prefetched ahead of the current read position per stream response (`0` disables; max `256`). Prefetch stops when the response ends or the client seeks or closes |
+| `STREMIO_RS_NZB_READAHEAD` | `16` | NZB segments prefetched ahead of the current read position per stream response (`0` disables; max `256`). Prefetch is clamped to bounded HTTP ranges and uses cooperative cancellation with bounded drain on seek/close so connections return to the pool |
 | `STREMIO_RS_NZB_READAHEAD_MB` | `24` | Estimated encoded size limit of one read-ahead window, capped at the L1 memory cache size |
 | `STREMIO_RS_METRICS` | `1` | Set `0` to disable the `/status` and `/metrics` monitoring endpoints |
 | `STREMIO_RS_TORRENTS` | `1` | Set `0` to disable the `librqbit` torrent engine |
@@ -400,5 +400,3 @@ Licensed under either of
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
 at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

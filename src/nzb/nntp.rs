@@ -1,24 +1,325 @@
-//! Pooled async NNTP / NNTPS (TLS) client for on-demand Usenet segment streaming.
+//! Pooled async NNTP / NNTPS (TLS) client for on-demand Usenet segment streaming
+//! with per-provider priority lanes, bounded drain on cancel, LIFO reuse, circuit
+//! breaker for transport failures, and per-release provider affinity.
 
-use super::cache::CachedSegment;
+use super::cache::{CachedSegment, CancelToken, CANCELLED_ERR};
 use super::parser::decode_yenc_part;
 use super::stats::{ConnTracker, FetchedBytes, NntpStats, NntpSummary, ProviderSummary};
 use super::NntpServerCfg;
 use crate::Shared;
 use axum::body::Bytes;
 use rustls::{ClientConfig, RootCertStore};
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, OnceLock};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{oneshot, Mutex};
 use tokio_rustls::TlsConnector;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 const IDLE_TTL: Duration = Duration::from_secs(60);
+
+/// Maximum remaining bytes to drain on a cancelled in-flight BODY so the
+/// article can be cached and the NNTP connection returned cleanly to the pool.
+const DRAIN_MAX_BYTES: u64 = 1024 * 1024; // 1 MiB
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum unread STAT responses to drain when a pipelined /nzb/check stops early.
+const STAT_DRAIN_MAX_REPLIES: usize = 16;
+const STAT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Circuit breaker threshold for consecutive transport/connection failures (never 430).
+const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
+const CIRCUIT_BASE_BACKOFF_SECS: u64 = 15;
+const CIRCUIT_MAX_BACKOFF_SECS: u64 = 60;
+
+/// Request priority lane within each provider's connection pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Priority {
+    /// Direct player demand read (highest priority).
+    Demand,
+    /// Read-ahead for an active stream; smaller `distance` (segments ahead) goes first.
+    Readahead(usize),
+    /// Background work: /nzb/check and /nzb/prewarm (lowest priority, with guaranteed share).
+    Background,
+}
+
+impl Priority {
+    fn is_background(self) -> bool {
+        matches!(self, Priority::Background)
+    }
+}
+
+struct Waiter {
+    tx: oneshot::Sender<PriorityPermit>,
+}
+
+struct ReadaheadWaiter {
+    distance: usize,
+    seq: u64,
+    tx: oneshot::Sender<PriorityPermit>,
+}
+
+impl PartialEq for ReadaheadWaiter {
+    fn eq(&self, other: &Self) -> bool {
+        self.distance == other.distance && self.seq == other.seq
+    }
+}
+impl Eq for ReadaheadWaiter {}
+
+impl PartialOrd for ReadaheadWaiter {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ReadaheadWaiter {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // BinaryHeap is a max-heap; reverse so smallest distance (then earliest seq) pops first.
+        other
+            .distance
+            .cmp(&self.distance)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct SchedState {
+    in_use: usize,
+    bg_in_use: usize,
+    seq: u64,
+    demand: VecDeque<Waiter>,
+    readahead: BinaryHeap<ReadaheadWaiter>,
+    background: VecDeque<Waiter>,
+}
+
+/// Per-provider priority connection scheduler replacing a FIFO semaphore.
+/// Serves Demand -> nearest Readahead -> Background, while reserving a small
+/// guaranteed share for Background whenever background work is queued so it cannot starve.
+pub(super) struct PriorityScheduler {
+    max_conns: usize,
+    bg_guaranteed: usize,
+    state: StdMutex<SchedState>,
+}
+
+pub(super) struct PriorityPermit {
+    sched: Arc<PriorityScheduler>,
+    is_bg: bool,
+    released: bool,
+}
+
+impl Drop for PriorityPermit {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.sched.release(self.is_bg);
+        }
+    }
+}
+
+impl PriorityScheduler {
+    pub(super) fn new(max_conns: usize) -> Arc<Self> {
+        let max_conns = max_conns.clamp(1, 32);
+        let bg_guaranteed = if max_conns >= 2 {
+            (max_conns / 16).clamp(1, 2)
+        } else {
+            0
+        };
+        Arc::new(Self {
+            max_conns,
+            bg_guaranteed,
+            state: StdMutex::new(SchedState {
+                in_use: 0,
+                bg_in_use: 0,
+                seq: 0,
+                demand: VecDeque::new(),
+                readahead: BinaryHeap::new(),
+                background: VecDeque::new(),
+            }),
+        })
+    }
+
+    pub(super) fn available_permits(&self) -> usize {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.max_conns.saturating_sub(s.in_use)
+    }
+
+    pub(super) async fn acquire(
+        self: &Arc<Self>,
+        priority: Priority,
+        cancel: Option<&Arc<CancelToken>>,
+    ) -> Result<PriorityPermit, String> {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(CANCELLED_ERR.into());
+        }
+        let rx = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.in_use < self.max_conns {
+                s.in_use += 1;
+                if priority.is_background() {
+                    s.bg_in_use += 1;
+                }
+                return Ok(PriorityPermit {
+                    sched: self.clone(),
+                    is_bg: priority.is_background(),
+                    released: false,
+                });
+            }
+            let (tx, rx) = oneshot::channel();
+            match priority {
+                Priority::Demand => s.demand.push_back(Waiter { tx }),
+                Priority::Readahead(distance) => {
+                    s.seq = s.seq.wrapping_add(1);
+                    let seq = s.seq;
+                    s.readahead.push(ReadaheadWaiter { distance, seq, tx });
+                }
+                Priority::Background => s.background.push_back(Waiter { tx }),
+            }
+            rx
+        };
+
+        if let Some(c) = cancel {
+            tokio::select! {
+                biased;
+                _ = c.cancelled() => Err(CANCELLED_ERR.into()),
+                res = rx => res.map_err(|_| "nntp pool closed".to_string()),
+            }
+        } else {
+            rx.await.map_err(|_| "nntp pool closed".to_string())
+        }
+    }
+
+    fn release(self: &Arc<Self>, was_bg: bool) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.in_use = s.in_use.saturating_sub(1);
+        if was_bg {
+            s.bg_in_use = s.bg_in_use.saturating_sub(1);
+        }
+
+        // Helper to pop the next live waiter from a queue and hand it a permit.
+        let try_bg = |s: &mut SchedState, sched: &Arc<PriorityScheduler>| -> bool {
+            while let Some(w) = s.background.pop_front() {
+                let permit = PriorityPermit {
+                    sched: sched.clone(),
+                    is_bg: true,
+                    released: false,
+                };
+                match w.tx.send(permit) {
+                    Ok(()) => {
+                        s.in_use += 1;
+                        s.bg_in_use += 1;
+                        return true;
+                    }
+                    Err(mut p) => {
+                        // Waiter already dropped; mark released so Drop doesn't re-enter release().
+                        p.released = true;
+                    }
+                }
+            }
+            false
+        };
+
+        let try_demand = |s: &mut SchedState, sched: &Arc<PriorityScheduler>| -> bool {
+            while let Some(w) = s.demand.pop_front() {
+                let permit = PriorityPermit {
+                    sched: sched.clone(),
+                    is_bg: false,
+                    released: false,
+                };
+                match w.tx.send(permit) {
+                    Ok(()) => {
+                        s.in_use += 1;
+                        return true;
+                    }
+                    Err(mut p) => {
+                        p.released = true;
+                    }
+                }
+            }
+            false
+        };
+
+        let try_readahead = |s: &mut SchedState, sched: &Arc<PriorityScheduler>| -> bool {
+            while let Some(w) = s.readahead.pop() {
+                let permit = PriorityPermit {
+                    sched: sched.clone(),
+                    is_bg: false,
+                    released: false,
+                };
+                match w.tx.send(permit) {
+                    Ok(()) => {
+                        s.in_use += 1;
+                        return true;
+                    }
+                    Err(mut p) => {
+                        p.released = true;
+                    }
+                }
+            }
+            false
+        };
+
+        // 1. Honor guaranteed background share when background is waiting and below share.
+        if s.bg_in_use < self.bg_guaranteed && !s.background.is_empty() && try_bg(&mut s, self) {
+            return;
+        }
+        // 2. Demand reads strictly beat read-ahead and extra background.
+        if try_demand(&mut s, self) {
+            return;
+        }
+        // 3. Nearest read-ahead next.
+        if try_readahead(&mut s, self) {
+            return;
+        }
+        // 4. Remaining background work uses spare capacity.
+        let _ = try_bg(&mut s, self);
+    }
+}
+
+#[derive(Default)]
+struct CircuitState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+}
+
+/// Per-provider circuit breaker that trips only on connection/transport failures
+/// and timeouts — never on NNTP 430 (missing article).
+struct CircuitBreaker {
+    state: StdMutex<CircuitState>,
+}
+
+impl CircuitBreaker {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new(CircuitState::default()),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.open_until.is_some_and(|t| t > Instant::now())
+    }
+
+    fn record_success(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.consecutive_failures = 0;
+        s.open_until = None;
+    }
+
+    fn record_transport_failure(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.consecutive_failures = s.consecutive_failures.saturating_add(1);
+        if s.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD {
+            let shift = (s.consecutive_failures - CIRCUIT_FAILURE_THRESHOLD).min(2);
+            let secs = (CIRCUIT_BASE_BACKOFF_SECS << shift).min(CIRCUIT_MAX_BACKOFF_SECS);
+            s.open_until = Some(Instant::now() + Duration::from_secs(secs));
+        }
+    }
+}
 
 fn shared_tls_connector() -> TlsConnector {
     static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
@@ -64,30 +365,33 @@ struct PoolKey {
 }
 
 struct ServerPool {
-    sem: Arc<Semaphore>,
+    sched: Arc<PriorityScheduler>,
     idle: Mutex<VecDeque<PooledConn>>,
     stats: Arc<NntpStats>,
+    circuit: CircuitBreaker,
 }
 
 pub struct NntpPool {
     pools: Mutex<HashMap<PoolKey, Arc<ServerPool>>>,
-    provider_stats: std::sync::Mutex<HashMap<(String, u16), Arc<NntpStats>>>,
+    provider_stats: StdMutex<HashMap<(String, u16), Arc<NntpStats>>>,
     pub(crate) stats: Arc<NntpStats>,
 }
 
 #[derive(Debug)]
 enum BodyErr {
-    /// Article missing (430); the connection is still usable.
+    /// Article missing (430); the connection is still usable and provider is healthy.
     NotFound(String),
-    /// Transport/protocol error; drop the connection.
+    /// Transport/protocol error; drop the connection and count toward circuit breaker.
     Broken(String),
+    /// Aborted due to caller cancellation when remaining bytes exceeded the drain budget.
+    Cancelled,
 }
 
 impl NntpPool {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             pools: Mutex::new(HashMap::new()),
-            provider_stats: std::sync::Mutex::new(HashMap::new()),
+            provider_stats: StdMutex::new(HashMap::new()),
             stats: Arc::new(NntpStats::default()),
         })
     }
@@ -133,30 +437,42 @@ impl NntpPool {
         let mut map = self.pools.lock().await;
         map.entry(key)
             .or_insert_with(|| {
-                let permits = srv.max_conns.clamp(1, 32);
                 let pstats = self.provider_stats_for(&srv.host, srv.port);
                 Arc::new(ServerPool {
-                    sem: Arc::new(Semaphore::new(permits)),
+                    sched: PriorityScheduler::new(srv.max_conns),
                     idle: Mutex::new(VecDeque::new()),
                     stats: pstats,
+                    circuit: CircuitBreaker::new(),
                 })
             })
             .clone()
+    }
+
+    pub(super) async fn is_circuit_open(&self, srv: &NntpServerCfg) -> bool {
+        let sp = self.server_pool(srv).await;
+        sp.circuit.is_open()
     }
 
     /// Prewarming only starts when at least half of the connection pool is free.
     pub(super) async fn has_spare_capacity(&self, srv: &NntpServerCfg) -> bool {
         let sp = self.server_pool(srv).await;
         let total = srv.max_conns.clamp(1, 32);
-        let free = sp.sem.available_permits();
+        let free = sp.sched.available_permits();
         free > 0 && free * 2 >= total
     }
 
+    /// LIFO pop: reuse the most recently used warm connection and prune expired ones.
     async fn pop_idle(sp: &ServerPool) -> Option<PooledConn> {
         let mut q = sp.idle.lock().await;
-        while let Some(conn) = q.pop_front() {
+        while let Some(front) = q.front() {
+            if front.last_used.elapsed() >= IDLE_TTL {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        while let Some(mut conn) = q.pop_back() {
             if conn.last_used.elapsed() < IDLE_TTL {
-                let mut conn = conn;
                 conn.set_idle(false);
                 return Some(conn);
             }
@@ -178,14 +494,28 @@ impl NntpPool {
         srv: &NntpServerCfg,
         message_id: &str,
     ) -> Result<Vec<u8>, String> {
-        let sp = self.server_pool(srv).await;
-        let _permit = sp
-            .sem
-            .acquire()
+        self.fetch_body_with_opts(srv, message_id, Priority::Demand, None, None)
             .await
-            .map_err(|_| "nntp pool closed".to_string())?;
+    }
 
-        // Try a reused idle connection first; if it fails with a transport error,
+    pub(super) async fn fetch_body_with_opts(
+        &self,
+        srv: &NntpServerCfg,
+        message_id: &str,
+        priority: Priority,
+        expected_bytes: Option<u64>,
+        cancel: Option<&Arc<CancelToken>>,
+    ) -> Result<Vec<u8>, String> {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(CANCELLED_ERR.into());
+        }
+        let sp = self.server_pool(srv).await;
+        let _permit = sp.sched.acquire(priority, cancel).await?;
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(CANCELLED_ERR.into());
+        }
+
+        // Try a reused idle connection first (LIFO); if it fails with a transport error,
         // transparently retry once on a fresh connection.
         if let Some(mut conn) = Self::pop_idle(&sp).await {
             match send_body(
@@ -193,16 +523,23 @@ impl NntpPool {
                 message_id,
                 Some(&self.stats),
                 Some(&sp.stats),
+                expected_bytes,
+                cancel,
             )
             .await
             {
                 Ok(raw) => {
+                    sp.circuit.record_success();
                     Self::push_idle(&sp, conn, srv.max_conns).await;
                     return Ok(raw);
                 }
                 Err(BodyErr::NotFound(msg)) => {
+                    sp.circuit.record_success();
                     Self::push_idle(&sp, conn, srv.max_conns).await;
                     return Err(msg);
+                }
+                Err(BodyErr::Cancelled) => {
+                    return Err(CANCELLED_ERR.into());
                 }
                 Err(BodyErr::Broken(_)) => {
                     // Drop broken idle connection and fall through to open a fresh one.
@@ -210,11 +547,16 @@ impl NntpPool {
             }
         }
 
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(CANCELLED_ERR.into());
+        }
+
         let mut conn = match open_conn(srv).await {
             Ok(c) => c,
             Err(e) => {
                 self.stats.connection_errors.fetch_add(1, Relaxed);
                 sp.stats.connection_errors.fetch_add(1, Relaxed);
+                sp.circuit.record_transport_failure();
                 return Err(e);
             }
         };
@@ -224,53 +566,88 @@ impl NntpPool {
             message_id,
             Some(&self.stats),
             Some(&sp.stats),
+            expected_bytes,
+            cancel,
         )
         .await
         {
             Ok(raw) => {
+                sp.circuit.record_success();
                 Self::push_idle(&sp, conn, srv.max_conns).await;
                 Ok(raw)
             }
             Err(BodyErr::NotFound(msg)) => {
+                sp.circuit.record_success();
                 Self::push_idle(&sp, conn, srv.max_conns).await;
                 Err(msg)
             }
-            Err(BodyErr::Broken(msg)) => Err(msg),
+            Err(BodyErr::Cancelled) => Err(CANCELLED_ERR.into()),
+            Err(BodyErr::Broken(msg)) => {
+                sp.circuit.record_transport_failure();
+                Err(msg)
+            }
         }
     }
 
     /// Send several STAT commands together over one pooled connection.
     /// Responses arrive in command order (RFC 3977 pipelining).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn stat_pipeline<F>(&self, srv: &NntpServerCfg, ids: &[String], report: &mut F)
     where
         F: FnMut(usize, Result<bool, String>) + Send,
     {
-        if ids.is_empty() {
+        self.stat_pipeline_cancellable(srv, ids, None, report).await;
+    }
+
+    /// Send several STAT commands together over one pooled connection in the Background lane.
+    /// If `stop` is set mid-pipeline and only a small number of replies remain, drains them
+    /// within a short timeout so the connection returns cleanly to the pool.
+    pub(super) async fn stat_pipeline_cancellable<F>(
+        &self,
+        srv: &NntpServerCfg,
+        ids: &[String],
+        stop: Option<&Arc<AtomicBool>>,
+        report: &mut F,
+    ) where
+        F: FnMut(usize, Result<bool, String>) + Send,
+    {
+        if ids.is_empty() || stop.is_some_and(|s| s.load(Acquire)) {
             return;
         }
         let sp = self.server_pool(srv).await;
-        let Ok(_permit) = sp.sem.acquire().await else {
+        let Ok(_permit) = sp.sched.acquire(Priority::Background, None).await else {
             for i in 0..ids.len() {
                 report(i, Err("nntp pool closed".into()));
             }
             return;
         };
+        if stop.is_some_and(|s| s.load(Acquire)) {
+            return;
+        }
         let mut done = 0usize;
         if let Some(mut conn) = Self::pop_idle(&sp).await {
-            if send_stat_pipeline(&mut conn.reader, ids, &mut done, report)
+            if send_stat_pipeline(&mut conn.reader, ids, &mut done, stop, report)
                 .await
                 .is_none()
             {
+                sp.circuit.record_success();
                 Self::push_idle(&sp, conn, srv.max_conns).await;
                 return;
             }
+            if stop.is_some_and(|s| s.load(Acquire)) {
+                return;
+            }
             // Retry unanswered commands on a fresh connection.
+        }
+        if stop.is_some_and(|s| s.load(Acquire)) {
+            return;
         }
         let mut conn = match open_conn(srv).await {
             Ok(c) => c,
             Err(e) => {
                 self.stats.connection_errors.fetch_add(1, Relaxed);
                 sp.stats.connection_errors.fetch_add(1, Relaxed);
+                sp.circuit.record_transport_failure();
                 for i in done..ids.len() {
                     report(i, Err(e.clone()));
                 }
@@ -278,11 +655,17 @@ impl NntpPool {
             }
         };
         conn.tracker = Some(ConnTracker::new(self.stats.clone(), Some(sp.stats.clone())));
-        match send_stat_pipeline(&mut conn.reader, ids, &mut done, report).await {
-            None => Self::push_idle(&sp, conn, srv.max_conns).await,
+        match send_stat_pipeline(&mut conn.reader, ids, &mut done, stop, report).await {
+            None => {
+                sp.circuit.record_success();
+                Self::push_idle(&sp, conn, srv.max_conns).await;
+            }
             Some(e) => {
-                for j in done..ids.len() {
-                    report(j, Err(e.clone()));
+                if !stop.is_some_and(|s| s.load(Acquire)) {
+                    sp.circuit.record_transport_failure();
+                    for j in done..ids.len() {
+                        report(j, Err(e.clone()));
+                    }
                 }
             }
         }
@@ -290,21 +673,19 @@ impl NntpPool {
 
     /// Check whether an article exists on `srv` using NNTP `STAT`.
     /// Returns `Ok(true)` on 223, `Ok(false)` on 430, or `Err` on transport/auth error.
+    #[allow(dead_code)]
     pub async fn stat_article(
         &self,
         srv: &NntpServerCfg,
         message_id: &str,
     ) -> Result<bool, String> {
         let sp = self.server_pool(srv).await;
-        let _permit = sp
-            .sem
-            .acquire()
-            .await
-            .map_err(|_| "nntp pool closed".to_string())?;
+        let _permit = sp.sched.acquire(Priority::Background, None).await?;
 
         if let Some(mut conn) = Self::pop_idle(&sp).await {
             match send_stat(&mut conn.reader, message_id).await {
                 Ok(present) => {
+                    sp.circuit.record_success();
                     Self::push_idle(&sp, conn, srv.max_conns).await;
                     return Ok(present);
                 }
@@ -319,16 +700,21 @@ impl NntpPool {
             Err(e) => {
                 self.stats.connection_errors.fetch_add(1, Relaxed);
                 sp.stats.connection_errors.fetch_add(1, Relaxed);
+                sp.circuit.record_transport_failure();
                 return Err(e);
             }
         };
         conn.tracker = Some(ConnTracker::new(self.stats.clone(), Some(sp.stats.clone())));
         match send_stat(&mut conn.reader, message_id).await {
             Ok(present) => {
+                sp.circuit.record_success();
                 Self::push_idle(&sp, conn, srv.max_conns).await;
                 Ok(present)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                sp.circuit.record_transport_failure();
+                Err(e)
+            }
         }
     }
 
@@ -355,15 +741,23 @@ impl NntpPool {
     }
 }
 
+async fn read_line_with_timeout(
+    reader: &mut BufReader<Box<dyn AsyncRw>>,
+    line: &mut String,
+    timeout: Duration,
+) -> Result<usize, String> {
+    line.clear();
+    tokio::time::timeout(timeout, reader.read_line(line))
+        .await
+        .map_err(|_| "nntp read timeout".to_string())?
+        .map_err(|e| format!("nntp read: {}", e))
+}
+
 async fn read_line_timeout(
     reader: &mut BufReader<Box<dyn AsyncRw>>,
     line: &mut String,
 ) -> Result<usize, String> {
-    line.clear();
-    tokio::time::timeout(IO_TIMEOUT, reader.read_line(line))
-        .await
-        .map_err(|_| "nntp read timeout".to_string())?
-        .map_err(|e| format!("nntp read: {}", e))
+    read_line_with_timeout(reader, line, IO_TIMEOUT).await
 }
 
 async fn write_all_timeout(
@@ -456,6 +850,7 @@ async fn send_stat_pipeline<F>(
     reader: &mut BufReader<Box<dyn AsyncRw>>,
     ids: &[String],
     done: &mut usize,
+    stop: Option<&Arc<AtomicBool>>,
     report: &mut F,
 ) -> Option<String>
 where
@@ -482,6 +877,28 @@ where
     }
     let mut line = String::new();
     for i in start..ids.len() {
+        if stop.is_some_and(|s| s.load(Acquire)) {
+            let remaining = ids.len() - i;
+            if remaining > STAT_DRAIN_MAX_REPLIES {
+                return Some("stat pipeline stopped".into());
+            }
+            // Drain the few remaining unread STAT replies quickly so this connection
+            // can return cleanly to the pool.
+            let deadline = Instant::now() + STAT_DRAIN_TIMEOUT;
+            for _ in 0..remaining {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Some("stat drain timeout".into());
+                }
+                match read_line_with_timeout(reader, &mut line, left).await {
+                    Ok(0) => return Some("nntp connection closed".into()),
+                    Ok(_) if line.starts_with("223") || line.starts_with("430") => {}
+                    Ok(_) => return Some("nntp unexpected stat reply".into()),
+                    Err(e) => return Some(e),
+                }
+            }
+            return None;
+        }
         match read_line_timeout(reader, &mut line).await {
             Ok(0) => return Some("nntp connection closed".into()),
             Ok(_) => {
@@ -505,13 +922,15 @@ async fn send_body(
     message_id: &str,
     stats: Option<&NntpStats>,
     provider: Option<&NntpStats>,
+    expected_bytes: Option<u64>,
+    cancel: Option<&Arc<CancelToken>>,
 ) -> Result<Vec<u8>, BodyErr> {
     let mut fetched = FetchedBytes {
         stats,
         provider,
         bytes: 0,
     };
-    let result = send_body_inner(reader, message_id, &mut fetched).await;
+    let result = send_body_inner(reader, message_id, &mut fetched, expected_bytes, cancel).await;
     match &result {
         Ok(_) => {
             if let Some(s) = stats {
@@ -537,6 +956,7 @@ async fn send_body(
                 p.other_article_errors.fetch_add(1, Relaxed);
             }
         }
+        Err(BodyErr::Cancelled) => {}
     }
     result
 }
@@ -545,6 +965,8 @@ async fn send_body_inner(
     reader: &mut BufReader<Box<dyn AsyncRw>>,
     message_id: &str,
     fetched: &mut FetchedBytes<'_>,
+    expected_bytes: Option<u64>,
+    cancel: Option<&Arc<CancelToken>>,
 ) -> Result<Vec<u8>, BodyErr> {
     let mid = if message_id.starts_with('<') {
         message_id.to_string()
@@ -577,12 +999,59 @@ async fn send_body_inner(
 
     let mut raw = Vec::with_capacity(512 * 1024);
     let mut buf = Vec::with_capacity(256);
+    let mut drain_state: Option<(Instant, u64)> = None;
     loop {
+        if let Some(c) = cancel {
+            if c.is_cancelled() {
+                if let Some((deadline, start_bytes)) = drain_state {
+                    if fetched.bytes.saturating_sub(start_bytes) > DRAIN_MAX_BYTES
+                        || Instant::now() >= deadline
+                    {
+                        return Err(BodyErr::Cancelled);
+                    }
+                } else {
+                    // First observation of cancellation: if we know more than DRAIN_MAX_BYTES
+                    // remains, close the connection immediately; otherwise let the article
+                    // finish within the bounded drain budget.
+                    if let Some(exp) = expected_bytes {
+                        if exp.saturating_sub(fetched.bytes) > DRAIN_MAX_BYTES {
+                            return Err(BodyErr::Cancelled);
+                        }
+                    }
+                    drain_state = Some((Instant::now() + DRAIN_TIMEOUT, fetched.bytes));
+                }
+            }
+        }
+
+        let read_timeout = match drain_state {
+            Some((deadline, _)) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(BodyErr::Cancelled);
+                }
+                left.min(IO_TIMEOUT)
+            }
+            None => IO_TIMEOUT,
+        };
+
         buf.clear();
-        let n = tokio::time::timeout(IO_TIMEOUT, reader.read_until(b'\n', &mut buf))
-            .await
-            .map_err(|_| BodyErr::Broken("nntp body read timeout".into()))?
-            .map_err(|e| BodyErr::Broken(format!("nntp body read: {}", e)))?;
+        let n = match tokio::time::timeout(read_timeout, reader.read_until(b'\n', &mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                return Err(if drain_state.is_some() {
+                    BodyErr::Cancelled
+                } else {
+                    BodyErr::Broken(format!("nntp body read: {}", e))
+                });
+            }
+            Err(_) => {
+                return Err(if drain_state.is_some() {
+                    BodyErr::Cancelled
+                } else {
+                    BodyErr::Broken("nntp body read timeout".into())
+                });
+            }
+        };
         if n == 0 {
             return Err(BodyErr::Broken("nntp unexpected EOF in body".into()));
         }
@@ -607,19 +1076,24 @@ pub(super) async fn nntp_fetch_body(
     message_id: &str,
 ) -> Result<Vec<u8>, String> {
     let mut conn = open_conn(srv).await?;
-    let res = send_body(&mut conn.reader, message_id, None, None).await;
+    let res = send_body(&mut conn.reader, message_id, None, None, None, None).await;
     let _ = conn.reader.get_mut().write_all(b"QUIT\r\n").await;
     res.map_err(|e| match e {
         BodyErr::NotFound(s) | BodyErr::Broken(s) => s,
+        BodyErr::Cancelled => CANCELLED_ERR.into(),
     })
 }
 
-/// Fetch and yEnc-decode a single NZB segment, using L1/L2 cache, single-flight
-/// coalescing, and the NNTP connection pool across configured servers.
-pub(super) async fn fetch_segment(
+/// Fetch and yEnc-decode a single NZB segment, using L1/L2 cache, cancellation-safe
+/// single-flight coalescing, priority lanes, circuit breaker, and per-release provider affinity.
+pub(super) async fn fetch_segment_with_opts(
     app: &Shared,
     servers: &[NntpServerCfg],
     message_id: &str,
+    priority: Priority,
+    expected_bytes: Option<u64>,
+    affinity: Option<Arc<AtomicUsize>>,
+    caller_cancel: Option<Arc<CancelToken>>,
 ) -> Result<CachedSegment, String> {
     if servers.is_empty() {
         return Err("no NNTP servers configured for this NZB".into());
@@ -630,46 +1104,87 @@ pub(super) async fn fetch_segment(
     let cache_dir = app.cfg.cache.clone();
     app.nzb
         .cache
-        .get_or_fetch(message_id, Some(&cache_dir), || async move {
-            let mut errors = Vec::new();
-            for (i, srv) in servers_owned.iter().enumerate() {
-                match pool.fetch_body(srv, &mid).await {
-                    Ok(raw) => {
-                        let seg = match decode_yenc_part(&raw) {
-                            Ok(part) => CachedSegment {
-                                data: Bytes::from(part.data),
-                                file_size: part.file_size,
-                                offset: part.offset,
-                            },
-                            Err(e) if e == "not yEnc payload" => {
-                                crate::util::log_warn(
-                                    "NZB: NNTP 222 returned a non-yEnc article; using raw payload",
-                                );
-                                CachedSegment {
-                                    data: Bytes::from(raw),
-                                    file_size: None,
-                                    offset: None,
-                                }
-                            }
-                            Err(e) => {
-                                pool.stats.other_article_errors.fetch_add(1, Relaxed);
-                                let msg = format!("provider {}: NNTP 222, {}", i + 1, e);
-                                crate::util::log_warn(&format!("NZB: {}", msg));
-                                errors.push(msg);
-                                continue;
-                            }
-                        };
-                        return Ok(seg);
-                    }
-                    Err(e) => {
-                        let msg = format!("provider {}: {}", i + 1, super::diag::safe_text(&e));
-                        crate::util::log_warn(&format!("NZB: NNTP fetch failed: {}", msg));
-                        errors.push(msg);
+        .get_or_fetch(message_id, Some(&cache_dir), caller_cancel, move |cancel| {
+            let servers_owned = servers_owned.clone();
+            let mid = mid.clone();
+            let pool = pool.clone();
+            let affinity = affinity.clone();
+            async move {
+                let n = servers_owned.len();
+                let start = affinity
+                    .as_ref()
+                    .map(|a| a.load(Relaxed) % n)
+                    .unwrap_or(0);
+                let ordered: Vec<usize> = (0..n).map(|off| (start + off) % n).collect();
+
+                // Skip providers with open circuit breakers unless every provider is open.
+                let mut candidates = Vec::with_capacity(n);
+                for &idx in &ordered {
+                    if !pool.is_circuit_open(&servers_owned[idx]).await {
+                        candidates.push(idx);
                     }
                 }
+                if candidates.is_empty() {
+                    candidates = ordered;
+                }
+
+                let mut errors = Vec::new();
+                for idx in candidates {
+                    if cancel.is_cancelled() {
+                        return Err(CANCELLED_ERR.into());
+                    }
+                    let srv = &servers_owned[idx];
+                    match pool
+                        .fetch_body_with_opts(srv, &mid, priority, expected_bytes, Some(&cancel))
+                        .await
+                    {
+                        Ok(raw) => {
+                            let seg = match decode_yenc_part(&raw) {
+                                Ok(part) => CachedSegment {
+                                    data: Bytes::from(part.data),
+                                    file_size: part.file_size,
+                                    offset: part.offset,
+                                },
+                                Err(e) if e == "not yEnc payload" => {
+                                    crate::util::log_warn(
+                                        "NZB: NNTP 222 returned a non-yEnc article; using raw payload",
+                                    );
+                                    CachedSegment {
+                                        data: Bytes::from(raw),
+                                        file_size: None,
+                                        offset: None,
+                                    }
+                                }
+                                Err(e) => {
+                                    pool.stats.other_article_errors.fetch_add(1, Relaxed);
+                                    let msg = format!("provider {}: NNTP 222, {}", idx + 1, e);
+                                    crate::util::log_warn(&format!("NZB: {}", msg));
+                                    errors.push(msg);
+                                    continue;
+                                }
+                            };
+                            if let Some(ref aff) = affinity {
+                                aff.store(idx, Release);
+                            }
+                            return Ok(seg);
+                        }
+                        Err(e) if e == CANCELLED_ERR => {
+                            return Err(CANCELLED_ERR.into());
+                        }
+                        Err(e) => {
+                            let msg = format!(
+                                "provider {}: {}",
+                                idx + 1,
+                                super::diag::safe_text(&e)
+                            );
+                            crate::util::log_warn(&format!("NZB: NNTP fetch failed: {}", msg));
+                            errors.push(msg);
+                        }
+                    }
+                }
+                let last_err = errors.join("; ");
+                Err(last_err)
             }
-            let last_err = errors.join("; ");
-            Err(last_err)
         })
         .await
 }

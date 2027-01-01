@@ -1,17 +1,59 @@
 //! Bounded two-tier (L1 memory LRU + L2 disk LRU) NZB segment cache with
-//! single-flight in-flight deduplication.
+//! cancellation-safe single-flight deduplication and async bounded disk writes.
 
 use axum::body::Bytes;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::SystemTime;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
 const DEFAULT_MEM_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 const DEFAULT_DISK_CACHE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+const DEFAULT_DISK_WRITE_QUEUE: usize = 64;
+pub(super) const CANCELLED_ERR: &str = "nntp fetch cancelled";
+
+/// Cooperative cancellation signal used by read-ahead and single-flight fetches.
+#[derive(Default)]
+pub(super) struct CancelToken {
+    flag: AtomicBool,
+    notify: Notify,
+}
+
+impl CancelToken {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(super) fn cancel(&self) {
+        if !self.flag.swap(true, Ordering::AcqRel) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        self.flag.store(false, Ordering::Release);
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn cancelled(&self) {
+        loop {
+            let n = self.notify.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            n.await;
+        }
+    }
+}
 
 /// Configured L1 memory cache size in bytes (used to bound NZB read-ahead).
 pub(super) fn mem_cache_limit_bytes() -> usize {
@@ -54,11 +96,30 @@ struct DiskState {
     max_bytes: u64,
 }
 
+struct InflightEntry {
+    notify: Notify,
+    result: StdMutex<Option<Result<CachedSegment, String>>>,
+    waiters: AtomicUsize,
+    cancel: Arc<CancelToken>,
+}
+
+enum DiskOp {
+    Write {
+        key: String,
+        seg: CachedSegment,
+        base_cache_dir: Option<PathBuf>,
+    },
+    Flush(oneshot::Sender<()>),
+}
+
 pub struct SegmentCache {
     mem: Mutex<MemState>,
     disk: Mutex<DiskState>,
-    inflight: StdMutex<HashMap<String, Arc<Notify>>>,
+    inflight: StdMutex<HashMap<String, Arc<InflightEntry>>>,
     clock: AtomicU64,
+    writer: StdMutex<Option<mpsc::Sender<DiskOp>>>,
+    disk_write_queue_cap: usize,
+    disk_writes_skipped: AtomicU64,
 }
 
 impl SegmentCache {
@@ -85,6 +146,20 @@ impl SegmentCache {
         max_disk_bytes: u64,
         disk_dir: Option<PathBuf>,
     ) -> Arc<Self> {
+        Self::with_limits_and_queue(
+            max_mem_bytes,
+            max_disk_bytes,
+            disk_dir,
+            DEFAULT_DISK_WRITE_QUEUE,
+        )
+    }
+
+    pub(super) fn with_limits_and_queue(
+        max_mem_bytes: usize,
+        max_disk_bytes: u64,
+        disk_dir: Option<PathBuf>,
+        queue_cap: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
             mem: Mutex::new(MemState {
                 map: HashMap::new(),
@@ -100,6 +175,9 @@ impl SegmentCache {
             }),
             inflight: StdMutex::new(HashMap::new()),
             clock: AtomicU64::new(1),
+            writer: StdMutex::new(None),
+            disk_write_queue_cap: queue_cap.max(1),
+            disk_writes_skipped: AtomicU64::new(0),
         })
     }
 
@@ -109,6 +187,55 @@ impl SegmentCache {
 
     fn disk_filename(key: &str) -> String {
         format!("{}.seg", crate::hash_id(key))
+    }
+
+    fn ensure_writer(self: &Arc<Self>) -> mpsc::Sender<DiskOp> {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tx) = *guard {
+            if !tx.is_closed() {
+                return tx.clone();
+            }
+        }
+        let (tx, mut rx) = mpsc::channel::<DiskOp>(self.disk_write_queue_cap);
+        let cache = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(op) = rx.recv().await {
+                let Some(cache) = cache.upgrade() else {
+                    break;
+                };
+                match op {
+                    DiskOp::Write {
+                        key,
+                        seg,
+                        base_cache_dir,
+                    } => {
+                        cache
+                            .write_disk_now(&key, &seg, base_cache_dir.as_deref())
+                            .await;
+                    }
+                    DiskOp::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        *guard = Some(tx.clone());
+        tx
+    }
+
+    /// Wait for all currently queued background disk writes to complete.
+    pub async fn flush_disk(self: &Arc<Self>) {
+        let tx = {
+            let guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            return;
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        if tx.send(DiskOp::Flush(done_tx)).await.is_ok() {
+            let _ = done_rx.await;
+        }
     }
 
     /// Initialize and index the L2 disk cache directory on startup:
@@ -228,18 +355,18 @@ impl SegmentCache {
                 return Some(e.seg.clone());
             }
         }
-        // Check L2 disk cache
+        // Check L2 disk cache (zero-copy slice over the read buffer).
         let dir = self.ensure_disk_dir(base_cache_dir).await?;
         let fname = Self::disk_filename(key);
         let path = dir.join(&fname);
         let raw = tokio::fs::read(&path).await.ok()?;
-        let seg = decode_disk_record(&raw)?;
+        let sz = raw.len() as u64;
+        let seg = decode_disk_record(raw)?;
         {
             let mut d = self.disk.lock().await;
             if let Some(e) = d.map.get_mut(&fname) {
                 e.last_touch = now;
             } else {
-                let sz = raw.len() as u64;
                 d.total_bytes = d.total_bytes.saturating_add(sz);
                 d.map.insert(
                     fname,
@@ -288,16 +415,14 @@ impl SegmentCache {
         );
     }
 
-    pub async fn put(&self, key: String, seg: CachedSegment, base_cache_dir: Option<&Path>) {
-        self.put_mem(key.clone(), seg.clone()).await;
-
+    async fn write_disk_now(&self, key: &str, seg: &CachedSegment, base_cache_dir: Option<&Path>) {
         let Some(dir) = self.ensure_disk_dir(base_cache_dir).await else {
             return;
         };
-        let encoded = encode_disk_record(&seg);
+        let encoded = encode_disk_record(seg);
         let sz = encoded.len() as u64;
         let now = self.tick();
-        let fname = Self::disk_filename(&key);
+        let fname = Self::disk_filename(key);
         let path = dir.join(&fname);
 
         let evict_paths: Vec<PathBuf> = {
@@ -350,6 +475,47 @@ impl SegmentCache {
         }
     }
 
+    /// Store in L1 memory immediately and enqueue an asynchronous L2 disk write.
+    /// If the bounded disk write queue is full, the disk write is skipped without blocking.
+    pub async fn put(
+        self: &Arc<Self>,
+        key: String,
+        seg: CachedSegment,
+        base_cache_dir: Option<&Path>,
+    ) {
+        self.put_mem(key.clone(), seg.clone()).await;
+        let tx = self.ensure_writer();
+        if tx
+            .try_send(DiskOp::Write {
+                key,
+                seg,
+                base_cache_dir: base_cache_dir.map(Path::to_path_buf),
+            })
+            .is_err()
+        {
+            self.disk_writes_skipped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Store in L1 memory and wait for the L2 disk write to finish (used by prewarm).
+    pub async fn put_sync(
+        self: &Arc<Self>,
+        key: String,
+        seg: CachedSegment,
+        base_cache_dir: Option<&Path>,
+    ) {
+        self.put_mem(key.clone(), seg.clone()).await;
+        let tx = self.ensure_writer();
+        let _ = tx
+            .send(DiskOp::Write {
+                key,
+                seg,
+                base_cache_dir: base_cache_dir.map(Path::to_path_buf),
+            })
+            .await;
+        self.flush_disk().await;
+    }
+
     pub(super) async fn disk_available(&self, base: &Path) -> bool {
         self.ensure_disk_dir(Some(base)).await.is_some()
     }
@@ -374,46 +540,116 @@ impl SegmentCache {
 
     /// Single-flight helper: returns `Ok(seg)` from cache or runs `fetch` once
     /// across concurrent callers for the same `key`.
-    pub async fn get_or_fetch<F, Fut>(
-        &self,
+    ///
+    /// If the original caller is cancelled while another waiter is waiting, the
+    /// spawned fetch continues uninterrupted for the remaining waiter(s). When
+    /// every waiter has left, `cancel` is signalled so the fetch can stop or
+    /// drain cleanly without restarting.
+    pub(super) async fn get_or_fetch<F, Fut>(
+        self: &Arc<Self>,
         key: &str,
         base_cache_dir: Option<&Path>,
-        fetch: F,
+        caller_cancel: Option<Arc<CancelToken>>,
+        mut fetch: F,
     ) -> Result<CachedSegment, String>
     where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<CachedSegment, String>>,
+        F: FnMut(Arc<CancelToken>) -> Fut,
+        Fut: Future<Output = Result<CachedSegment, String>> + Send + 'static,
     {
         loop {
+            if caller_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return Err(CANCELLED_ERR.into());
+            }
             if let Some(hit) = self.get(key, base_cache_dir).await {
                 return Ok(hit);
             }
-            let waiter_opt = {
+
+            let (entry, is_leader) = {
                 let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(notify) = map.get(key) {
-                    Some(notify.clone())
+                if let Some(existing) = map.get(key) {
+                    existing.waiters.fetch_add(1, Ordering::AcqRel);
+                    // Another reader wants this segment: clear any prior cancel signal.
+                    existing.cancel.clear();
+                    (existing.clone(), false)
                 } else {
-                    map.insert(key.to_string(), Arc::new(Notify::new()));
-                    None
+                    let entry = Arc::new(InflightEntry {
+                        notify: Notify::new(),
+                        result: StdMutex::new(None),
+                        waiters: AtomicUsize::new(1),
+                        cancel: CancelToken::new(),
+                    });
+                    map.insert(key.to_string(), entry.clone());
+                    (entry, true)
                 }
             };
-            if let Some(notify) = waiter_opt {
-                // Subscribe before checking so a completion between the check and the
-                // wait cannot be missed.
-                let notified = notify.notified();
+
+            let waiter_guard = WaiterGuard {
+                entry: entry.clone(),
+            };
+
+            if is_leader {
+                let fut = fetch(entry.cancel.clone());
+                let cache = self.clone();
+                let key_owned = key.to_string();
+                let dir_owned = base_cache_dir.map(Path::to_path_buf);
+                let entry_c = entry.clone();
+                tokio::spawn(async move {
+                    let res = fut.await;
+                    if let Ok(ref seg) = res {
+                        cache
+                            .put(key_owned.clone(), seg.clone(), dir_owned.as_deref())
+                            .await;
+                    }
+                    {
+                        let mut slot = entry_c.result.lock().unwrap_or_else(|e| e.into_inner());
+                        *slot = Some(res);
+                    }
+                    {
+                        let mut map = cache.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                        if map
+                            .get(&key_owned)
+                            .is_some_and(|e| Arc::ptr_eq(e, &entry_c))
+                        {
+                            map.remove(&key_owned);
+                        }
+                    }
+                    entry_c.notify.notify_waiters();
+                });
+            }
+
+            let res = loop {
+                let notified = entry.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                notified.await;
+                if let Some(res) = entry
+                    .result
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    break res;
+                }
+                if let Some(ref cc) = caller_cancel {
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = cc.cancelled() => {
+                            break Err(CANCELLED_ERR.into());
+                        }
+                    }
+                } else {
+                    notified.await;
+                }
+            };
+            drop(waiter_guard);
+
+            // If we joined an in-flight entry that was already winding down from
+            // a previous cancellation while we ourselves were not cancelled, retry once.
+            if !is_leader
+                && res.as_ref().is_err_and(|e| e == CANCELLED_ERR)
+                && !caller_cancel.as_ref().is_some_and(|c| c.is_cancelled())
+            {
                 continue;
             }
-            // We are the leader for this key. The guard releases waiters even if
-            // this future is cancelled (for example an aborted read-ahead task).
-            let guard = InflightGuard { cache: self, key };
-            let res = fetch().await;
-            if let Ok(ref seg) = res {
-                self.put(key.to_string(), seg.clone(), base_cache_dir).await;
-            }
-            drop(guard);
             return res;
         }
     }
@@ -426,6 +662,11 @@ impl SegmentCache {
     #[cfg(test)]
     pub async fn disk_bytes(&self) -> u64 {
         self.disk.lock().await.total_bytes
+    }
+
+    #[cfg(test)]
+    pub fn disk_writes_skipped(&self) -> u64 {
+        self.disk_writes_skipped.load(Ordering::Relaxed)
     }
 }
 
@@ -450,36 +691,31 @@ fn encode_disk_record(seg: &CachedSegment) -> Vec<u8> {
     out
 }
 
-fn decode_disk_record(raw: &[u8]) -> Option<CachedSegment> {
+fn decode_disk_record(raw: Vec<u8>) -> Option<CachedSegment> {
     if raw.len() < 17 {
         return None;
     }
     let flags = raw[0];
     let fs = u64::from_le_bytes(raw[1..9].try_into().ok()?);
     let off = u64::from_le_bytes(raw[9..17].try_into().ok()?);
+    let data = Bytes::from(raw).slice(17..);
     Some(CachedSegment {
-        data: Bytes::copy_from_slice(&raw[17..]),
+        data,
         file_size: if flags & 1 != 0 { Some(fs) } else { None },
         offset: if flags & 2 != 0 { Some(off) } else { None },
     })
 }
 
-/// Removes an in-flight marker and wakes waiters when the leader finishes or is cancelled.
-struct InflightGuard<'a> {
-    cache: &'a SegmentCache,
-    key: &'a str,
+/// Tracks active callers awaiting an in-flight fetch. Only signals cancellation
+/// when the last waiter drops.
+struct WaiterGuard {
+    entry: Arc<InflightEntry>,
 }
 
-impl Drop for InflightGuard<'_> {
+impl Drop for WaiterGuard {
     fn drop(&mut self) {
-        let removed = self
-            .cache
-            .inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(self.key);
-        if let Some(notify) = removed {
-            notify.notify_waiters();
+        if self.entry.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.entry.cancel.cancel();
         }
     }
 }

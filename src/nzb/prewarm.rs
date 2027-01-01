@@ -171,12 +171,20 @@ pub async fn nzb_prewarm(State(app): State<Shared>, body: axum::body::Bytes) -> 
         // In-memory only: persist it without another NNTP request.
         let seg = match cache.memory_segment(id).await {
             Some(seg) => {
-                cache.put(id.clone(), seg.clone(), Some(dir)).await;
+                cache.put_sync(id.clone(), seg.clone(), Some(dir)).await;
                 cached += 1;
                 seg
             }
             None => {
-                let fetch = nntp::fetch_segment(&app, &servers, id);
+                let fetch = nntp::fetch_segment_with_opts(
+                    &app,
+                    &servers,
+                    id,
+                    nntp::Priority::Background,
+                    None,
+                    None,
+                    None,
+                );
                 tokio::pin!(fetch);
                 loop {
                     tokio::select! {
@@ -202,6 +210,9 @@ pub async fn nzb_prewarm(State(app): State<Shared>, body: axum::body::Bytes) -> 
             }
         };
         bytes += seg.data.len() as u64;
+    }
+    if fetched > 0 {
+        cache.flush_disk().await;
     }
     let status = if fetched == 0 {
         "already-warm"

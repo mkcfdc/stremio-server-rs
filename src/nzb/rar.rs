@@ -1,18 +1,25 @@
 //! Pure-Rust on-demand streamer for stored (uncompressed, unencrypted)
 //! single- and multi-volume RAR4 and RAR5 archives over NZB/NNTP.
 
+use super::nntp::Priority;
 use super::parser::{has_sample_token, is_video};
-use super::stream::{probe_file, read_bytes_at, read_chunk_at, NzbFileMeta};
+use super::stream::{
+    probe_file, probe_file_with_priority, read_bytes_at, read_bytes_at_with_priority,
+    read_chunk_at, NzbFileMeta,
+};
 use super::{NntpServerCfg, NzbFile};
 use crate::Shared;
 use axum::body::{Body, Bytes};
 use futures_util::stream;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 const RAR4_SIG: &[u8; 7] = b"Rar!\x1a\x07\x00";
 const RAR5_SIG: &[u8; 8] = b"Rar!\x1a\x07\x01\x00";
 const HEADER_PROBE_BYTES: usize = 64 * 1024;
+/// Pre-fetch the next RAR volume header once within this distance of the boundary.
+const NEXT_VOL_PREFETCH_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RarFormat {
@@ -311,16 +318,25 @@ pub(super) async fn probe_rar_archive(
     app: &Shared,
     servers: &[NntpServerCfg],
     volumes: Vec<NzbFile>,
+    affinity: Option<&Arc<AtomicUsize>>,
 ) -> Result<Arc<RarArchive>, RarProbeError> {
     if volumes.is_empty() {
         return Err(RarProbeError::NotRar("no RAR volumes".into()));
     }
-    let meta0 = probe_file(app, servers, &volumes[0])
+    let meta0 = probe_file(app, servers, &volumes[0], affinity)
         .await
         .map_err(RarProbeError::Io)?;
-    let hdr_bytes = read_bytes_at(app, servers, &volumes[0], &meta0, 0, HEADER_PROBE_BYTES)
-        .await
-        .map_err(RarProbeError::Io)?;
+    let hdr_bytes = read_bytes_at(
+        app,
+        servers,
+        &volumes[0],
+        &meta0,
+        0,
+        HEADER_PROBE_BYTES,
+        affinity,
+    )
+    .await
+    .map_err(RarProbeError::Io)?;
     let (format, entries) = parse_volume_entries(&hdr_bytes)?;
     let target = pick_target_entry(&entries)
         .ok_or_else(|| RarProbeError::NotRar("no file entries found in RAR volume 0".into()))?;
@@ -359,6 +375,8 @@ impl RarArchive {
         app: &Shared,
         servers: &[NntpServerCfg],
         vol_idx: usize,
+        priority: Priority,
+        affinity: Option<&Arc<AtomicUsize>>,
     ) -> Result<VolumeSlice, String> {
         if let Some(existing) = self
             .slices
@@ -373,8 +391,18 @@ impl RarArchive {
             .volumes
             .get(vol_idx)
             .ok_or_else(|| format!("RAR volume {} out of range", vol_idx))?;
-        let meta = probe_file(app, servers, file).await?;
-        let hdr = read_bytes_at(app, servers, file, &meta, 0, HEADER_PROBE_BYTES).await?;
+        let meta = probe_file_with_priority(app, servers, file, priority, affinity).await?;
+        let hdr = read_bytes_at_with_priority(
+            app,
+            servers,
+            file,
+            &meta,
+            0,
+            HEADER_PROBE_BYTES,
+            priority,
+            affinity,
+        )
+        .await?;
         let entries = match self.format {
             RarFormat::Rar4 => parse_rar4_headers(&hdr),
             RarFormat::Rar5 => parse_rar5_headers(&hdr),
@@ -408,8 +436,11 @@ impl RarArchive {
         app: &Shared,
         servers: &[NntpServerCfg],
         offset: u64,
+        affinity: Option<&Arc<AtomicUsize>>,
     ) -> Result<(usize, u64, VolumeSlice), String> {
-        let s0 = self.volume_slice(app, servers, 0).await?;
+        let s0 = self
+            .volume_slice(app, servers, 0, Priority::Demand, affinity)
+            .await?;
         if offset < s0.pack_size || self.volumes.len() == 1 {
             return Ok((0, offset, s0));
         }
@@ -417,20 +448,26 @@ impl RarArchive {
         let v1_pack = if let Some(p) = cached_v1 {
             p
         } else {
-            let s1 = self.volume_slice(app, servers, 1).await?;
+            let s1 = self
+                .volume_slice(app, servers, 1, Priority::Demand, affinity)
+                .await?;
             s1.pack_size.max(1)
         };
         let after0 = offset - s0.pack_size;
         let est_idx = (1 + (after0 / v1_pack) as usize).min(self.volumes.len() - 1);
         let est_in_vol = after0 - ((est_idx - 1) as u64).saturating_mul(v1_pack);
-        let slice = self.volume_slice(app, servers, est_idx).await?;
+        let slice = self
+            .volume_slice(app, servers, est_idx, Priority::Demand, affinity)
+            .await?;
         if est_in_vol < slice.pack_size {
             return Ok((est_idx, est_in_vol, slice));
         }
         // Fallback linear walk for non-uniform volume sizes.
         let mut acc = s0.pack_size;
         for i in 1..self.volumes.len() {
-            let s = self.volume_slice(app, servers, i).await?;
+            let s = self
+                .volume_slice(app, servers, i, Priority::Demand, affinity)
+                .await?;
             if offset < acc.saturating_add(s.pack_size) {
                 return Ok((i, offset - acc, s));
             }
@@ -445,6 +482,7 @@ impl RarArchive {
         servers: Vec<NntpServerCfg>,
         start: u64,
         end: u64,
+        affinity: Arc<AtomicUsize>,
     ) -> Body {
         let total = if end >= start && self.total_size > 0 {
             end - start + 1
@@ -459,28 +497,85 @@ impl RarArchive {
                 start,
                 total,
                 super::stream::Readahead::new(),
+                affinity,
+                None::<usize>,
             ),
-            |(arc, app, servers, cursor, remaining, mut readahead)| async move {
+            |(
+                arc,
+                app,
+                servers,
+                cursor,
+                remaining,
+                mut readahead,
+                affinity,
+                mut prefetched_vol,
+            )| async move {
                 if remaining == 0 {
                     return None;
                 }
-                let (vol_idx, in_vol, slice) = match arc.locate(&app, &servers, cursor).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        crate::util::log_warn(&format!(
-                            "NZB: RAR stream interrupted offset={} error={:?}",
-                            cursor,
-                            super::diag::safe_text(&e)
-                        ));
-                        return Some((
-                            Err(std::io::Error::other(e)),
-                            (arc, app, servers, cursor, 0, readahead),
-                        ));
-                    }
-                };
+                let (vol_idx, in_vol, slice) =
+                    match arc.locate(&app, &servers, cursor, Some(&affinity)).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            crate::util::log_warn(&format!(
+                                "NZB: RAR stream interrupted offset={} error={:?}",
+                                cursor,
+                                super::diag::safe_text(&e)
+                            ));
+                            return Some((
+                                Err(std::io::Error::other(e)),
+                                (
+                                    arc,
+                                    app,
+                                    servers,
+                                    cursor,
+                                    0,
+                                    readahead,
+                                    affinity,
+                                    prefetched_vol,
+                                ),
+                            ));
+                        }
+                    };
                 let avail_in_vol = slice.pack_size.saturating_sub(in_vol);
+                // Pre-fetch the next RAR volume header before reaching the boundary.
+                let next_vol = vol_idx + 1;
+                if next_vol < arc.volumes.len()
+                    && remaining > avail_in_vol
+                    && avail_in_vol <= NEXT_VOL_PREFETCH_BYTES
+                    && prefetched_vol != Some(next_vol)
+                {
+                    let already = arc
+                        .slices
+                        .read()
+                        .await
+                        .get(next_vol)
+                        .and_then(|s| s.as_ref())
+                        .is_some();
+                    if !already {
+                        prefetched_vol = Some(next_vol);
+                        let arc_c = arc.clone();
+                        let app_c = app.clone();
+                        let servers_c = servers.clone();
+                        let aff_c = affinity.clone();
+                        tokio::spawn(async move {
+                            let _ = arc_c
+                                .volume_slice(
+                                    &app_c,
+                                    &servers_c,
+                                    next_vol,
+                                    Priority::Readahead(1),
+                                    Some(&aff_c),
+                                )
+                                .await;
+                        });
+                    }
+                }
                 let want = remaining.min(avail_in_vol).min(1024 * 1024) as usize;
                 let vol_offset = slice.data_offset.saturating_add(in_vol);
+                let vol_range_end = vol_offset
+                    .saturating_add(remaining.min(avail_in_vol))
+                    .saturating_sub(1);
                 let vol_file = &arc.volumes[vol_idx];
                 match read_chunk_at(
                     &app,
@@ -489,7 +584,9 @@ impl RarArchive {
                     &slice.meta,
                     vol_offset,
                     want,
+                    Some(vol_range_end),
                     Some(&mut readahead),
+                    Some(&affinity),
                 )
                 .await
                 {
@@ -498,7 +595,16 @@ impl RarArchive {
                         let n = chunk.len() as u64;
                         Some((
                             Ok::<Bytes, std::io::Error>(chunk),
-                            (arc, app, servers, cursor + n, remaining - n, readahead),
+                            (
+                                arc,
+                                app,
+                                servers,
+                                cursor + n,
+                                remaining - n,
+                                readahead,
+                                affinity,
+                                prefetched_vol,
+                            ),
                         ))
                     }
                     Err(e) => {
@@ -511,7 +617,16 @@ impl RarArchive {
                         ));
                         Some((
                             Err(std::io::Error::other(e)),
-                            (arc, app, servers, cursor, 0, readahead),
+                            (
+                                arc,
+                                app,
+                                servers,
+                                cursor,
+                                0,
+                                readahead,
+                                affinity,
+                                prefetched_vol,
+                            ),
                         ))
                     }
                 }

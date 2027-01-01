@@ -352,3 +352,27 @@ fn md5_matches_known_vectors() {
     let hex: String = h.iter().map(|b| format!("{:02x}", b)).collect();
     assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
 }
+
+#[tokio::test]
+async fn obfuscated_7z_multivolume_streams_even_when_a_later_part_is_selected() {
+    let mut items = dir_items("z7m", true, true);
+    items.reverse();
+    let env = setup(&items).await;
+    let loc = env.create("obf7m", &items).await;
+    let movie = read("src/movie.mkv.bin");
+    // Request each part explicitly, including later parts without a signature.
+    for it in &items {
+        let r = env.get(&format!("/nzb/stream/obf7m/{}", it.0), None).await;
+        let st = r.status();
+        let b = body(r).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{}: {}",
+            it.0,
+            String::from_utf8_lossy(&b)
+        );
+        assert!(b == movie, "{} body differs ({} bytes)", it.0, b.len());
+    }
+    let _ = loc;
+}

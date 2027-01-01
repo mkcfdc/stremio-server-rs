@@ -378,7 +378,7 @@ pub(super) async fn discover(
     }
     // RAR4 headers carry no volume number, so without names the order is unknown.
     out.rar_unordered = Some(
-        "obfuscated RAR4 set: volume order cannot be determined from headers, yEnc names or PAR2"
+        "obfuscated RAR4 set: volume order cannot be determined from headers, yenc names or PAR2"
             .into(),
     );
     out

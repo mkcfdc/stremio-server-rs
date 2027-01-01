@@ -1260,6 +1260,30 @@ async fn nzb_stream_inner(
             }
         }
     }
+    // Obfuscated 7z multi-volume set: the selected file may be a later part,
+    // which carries no signature. Look for the first volume by content.
+    if !raw_mode
+        && archive_kind.is_none()
+        && detected_mime.is_none()
+        && !is_video(&file.name)
+        && !entry
+            .files
+            .iter()
+            .any(|f| archive_type_of(&f.name).is_some() || is_video(&f.name))
+    {
+        let d = volumes::discover(
+            &app,
+            &entry.servers,
+            &entry.files,
+            Some(&entry.preferred_provider),
+        )
+        .await;
+        if !d.sevenz.is_empty() {
+            archive_kind = Some("7zip");
+        } else if !d.zip.is_empty() {
+            archive_kind = Some("zip");
+        }
+    }
     if !raw_mode {
         if let Some(kind @ ("7zip" | "zip")) = archive_kind {
             let ck = if kind == "7zip" {

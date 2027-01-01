@@ -70,6 +70,21 @@ pub(crate) fn base_url_from_headers(headers: &HeaderMap, port: u16, secure: bool
     format!("{}://127.0.0.1:{}", scheme, port)
 }
 
+fn local_ipv4(addresses: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in addresses.split_whitespace() {
+        if let Ok(ip) = a.parse::<std::net::Ipv4Addr>() {
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                let ip = ip.to_string();
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
 pub async fn get_settings(
     State(app): State<Shared>,
     headers: HeaderMap,
@@ -77,6 +92,31 @@ pub async fn get_settings(
 ) -> Response {
     let values = app.settings.lock().await.clone();
     let base_url = base_url_from_headers(&headers, app.cfg.port, secure.is_some());
+    let mut ips = Vec::new();
+    // Behind a published Docker port, the client may reach the server through the
+    // host's LAN address rather than the container's own address.
+    if let Ok(u) = url::Url::parse(&base_url) {
+        if let Some(ip) = u
+            .host_str()
+            .and_then(|h| h.parse::<std::net::Ipv4Addr>().ok())
+        {
+            if ip.is_private() {
+                ips.push(ip.to_string());
+            }
+        }
+    }
+    if let Ok(out) = Command::new("hostname").arg("-I").output().await {
+        for ip in local_ipv4(&String::from_utf8_lossy(&out.stdout)) {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+    let mut remote_https = vec![serde_json::json!({"name": "Disabled", "val": ""})];
+    remote_https.extend(
+        ips.iter()
+            .map(|ip| serde_json::json!({"name": ip, "val": ip})),
+    );
     Json(serde_json::json!({
         "options": [
             {"id": "localAddonEnabled", "label": "ENABLE_LOCAL_FILES_ADDON", "type": "checkbox"},
@@ -86,7 +126,7 @@ pub async fn get_settings(
                 "type": "select",
                 "class": "https",
                 "icon": true,
-                "selections": [{"name": "Disabled", "val": ""}]
+                "selections": remote_https
             },
             {
                 "id": "cacheSize",
@@ -101,6 +141,14 @@ pub async fn get_settings(
                     {"name": "10GB", "val": 10737418240u64},
                     {"name": "\u{221e}", "val": null}
                 ]
+            },
+            {
+                "id": "cacheRoot",
+                "label": "SETTINGS_CACHING_DRIVE",
+                "type": "select",
+                "class": "caching",
+                "supportsDirectory": false,
+                "selections": [{"name": "Default", "val": app.cfg.cache.to_string_lossy()}]
             }
         ],
         "values": values,
@@ -196,8 +244,11 @@ pub async fn network_info() -> Response {
 }
 
 pub async fn device_info(State(app): State<Shared>) -> Response {
-    let vaapi = Path::new(&app.cfg.vaapi_device).exists();
-    Json(serde_json::json!({"availableHardwareAccelerations": vaapi})).into_response()
+    let mut accelerations: Vec<&str> = Vec::new();
+    if Path::new(&app.cfg.vaapi_device).exists() {
+        accelerations.push("vaapi");
+    }
+    Json(serde_json::json!({"availableHardwareAccelerations": accelerations})).into_response()
 }
 
 pub async fn health() -> &'static str {

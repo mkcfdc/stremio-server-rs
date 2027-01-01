@@ -45,6 +45,7 @@ name = "stremio-rs"
 path = "src/stremio_rs.rs"
 
 [dev-dependencies]
+serde = { version = "1", features = ["derive"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [patch.crates-io]

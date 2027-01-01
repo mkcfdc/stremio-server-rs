@@ -1551,3 +1551,5 @@ sleep 30
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+#[path = "core_contract_tests.rs"]
+mod core_contract;

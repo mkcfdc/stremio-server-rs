@@ -7,9 +7,15 @@
 //!   - GET/POST /:ih/remove  and  /removeAll
 //!   - Stream-window-only piece downloads + head/tail prewarm + >85% read next-episode prefetch.
 
+mod compat;
 mod stream;
 mod util;
 
+#[cfg(test)]
+#[allow(dead_code)]
+mod stremio_core_statistics;
+#[cfg(test)]
+mod stremio_core_tests;
 #[cfg(test)]
 mod tests;
 
@@ -18,7 +24,6 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use base64::Engine;
 use librqbit::{
     api::TorrentIdOrHash, dht::DhtPersistenceConfig, limits::LimitsConfig, AddTorrent,
     AddTorrentOptions, DhtSessionConfig, ManagedTorrent, Session, SessionOptions,
@@ -94,6 +99,7 @@ impl TorrentSettings {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct TorrentMetrics {
+    pub guessed_file_idx: Option<i64>,
     pub metadata_ms: Option<u64>,
     pub first_byte_ms: Option<u64>,
     pub last_read_offset: HashMap<usize, u64>,
@@ -117,7 +123,7 @@ fn parse_idle_timeout() -> Duration {
 
 pub struct TorrentEngine {
     pub(super) session: Arc<Session>,
-    settings: Mutex<TorrentSettings>,
+    settings: StdMutex<TorrentSettings>,
     idle_timeout: Duration,
     pub(super) last_used: Arc<StdMutex<HashMap<String, Instant>>>,
     pub(super) active_streams: Arc<StdMutex<HashMap<String, usize>>>,
@@ -154,7 +160,7 @@ impl TorrentEngine {
             .map_err(|e| format!("librqbit init: {}", e))?;
         Ok(Self {
             session,
-            settings: Mutex::new(initial),
+            settings: StdMutex::new(initial),
             idle_timeout: parse_idle_timeout(),
             last_used: Arc::new(StdMutex::new(HashMap::new())),
             active_streams: Arc::new(StdMutex::new(HashMap::new())),
@@ -167,13 +173,20 @@ impl TorrentEngine {
 
     pub async fn update_settings(&self, m: &serde_json::Map<String, serde_json::Value>) {
         let new_s = TorrentSettings::from_map(m);
-        *self.settings.lock().await = new_s;
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = new_s;
         self.enforce_cache_limit(None).await;
     }
 
     #[allow(dead_code)]
     pub async fn current_settings(&self) -> TorrentSettings {
-        self.settings.lock().await.clone()
+        self.current_settings_sync()
+    }
+
+    pub(super) fn current_settings_sync(&self) -> TorrentSettings {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(super) fn touch(&self, ih: &str) {
@@ -212,7 +225,7 @@ impl TorrentEngine {
     /// Evict least-recently-used idle torrents when total cached bytes exceed settings.cache_size.
     /// Torrents with active HTTP streams are never evicted.
     pub async fn enforce_cache_limit(&self, keep_ih: Option<&str>) {
-        let limit = self.settings.lock().await.cache_size;
+        let limit = self.current_settings_sync().cache_size;
         if limit == 0 {
             return;
         }
@@ -448,7 +461,7 @@ impl TorrentEngine {
             .unwrap_or_default();
         let mut obj = serde_json::json!({
             "infoHash": ih,
-            "name": name,
+            "name": name.unwrap_or_else(|| ih.clone()),
             "files": files,
             "subtitles": subtitles,
             "downloaded": st.progress_bytes,
@@ -474,6 +487,14 @@ impl TorrentEngine {
             "finished": st.finished,
             "engine": "librqbit"
         });
+        let guessed = m.guessed_file_idx.unwrap_or_else(|| {
+            obj["files"]
+                .as_array()
+                .map(|f| compat::guess_file_idx(f, &serde_json::json!({})))
+                .unwrap_or(-1)
+        });
+        obj["guessedFileIdx"] = serde_json::json!(guessed);
+        obj["opts"] = self.compat_opts(h);
         if let Some(idx) = file_idx {
             if let Some(f) = obj["files"].as_array().and_then(|a| a.get(idx)).cloned() {
                 let flen = f.get("length").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -519,8 +540,35 @@ impl TorrentEngine {
             }
         }
         trackers.extend(extract_query_trackers(query));
+        let guess = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("guessFileIdx").cloned())
+            .filter(compat::js_truthy);
         match self.ensure_torrent(info_hash, &trackers, only_files).await {
-            Ok(h) => Json(self.torrent_stats_json(&h, None)).into_response(),
+            Ok(h) => {
+                if let Some(info) = guess {
+                    let files: Vec<serde_json::Value> = h
+                        .with_metadata(|m| {
+                            m.file_infos
+                                .iter()
+                                .map(|f| {
+                                    serde_json::json!({
+                                        "path": f.relative_filename.to_string_lossy(),
+                                        "length": f.len,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let idx = compat::guess_file_idx(&files, &info);
+                    self.remember_guess(&h.info_hash().as_string(), idx);
+                    let mut stats = self.torrent_stats_json(&h, None);
+                    stats["guessedFileIdx"] = serde_json::json!(idx);
+                    Json(stats).into_response()
+                } else {
+                    Json(self.torrent_stats_json(&h, None)).into_response()
+                }
+            }
             Err(e) => (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({"error": e})),
@@ -529,7 +577,7 @@ impl TorrentEngine {
         }
     }
 
-    /// Top-level POST/GET /create with body { "from": "magnet:...|http...|infoHash" } or { "blob": "<base64 .torrent>" }
+    /// Top-level POST/GET /create with body { "from": "magnet:...|http...|infoHash" } or { "blob": "<hex or base64 .torrent>" }
     pub async fn handle_create_generic(&self, body: &[u8], query: &str) -> Response {
         let v: serde_json::Value =
             serde_json::from_slice(body).unwrap_or_else(|_| serde_json::json!({}));
@@ -541,10 +589,10 @@ impl TorrentEngine {
         let blob = v.get("blob").and_then(|x| x.as_str());
 
         if let Some(b64) = blob {
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+            let Ok(bytes) = compat::decode_blob(b64) else {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "invalid base64 blob"})),
+                    Json(serde_json::json!({"error": "invalid hex or base64 blob"})),
                 )
                     .into_response();
             };

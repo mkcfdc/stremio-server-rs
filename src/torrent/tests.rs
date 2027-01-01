@@ -3,7 +3,11 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use librqbit::{create_torrent, CreateTorrentOptions, ListenerOptions};
 use std::net::Ipv4Addr;
 
-async fn make_test_engine(dir: PathBuf, cache_size: u64, idle_timeout: Duration) -> TorrentEngine {
+pub(super) async fn make_test_engine(
+    dir: PathBuf,
+    cache_size: u64,
+    idle_timeout: Duration,
+) -> TorrentEngine {
     let _ = std::fs::create_dir_all(&dir);
     let opts = SessionOptions {
         persistence: None,
@@ -21,7 +25,7 @@ async fn make_test_engine(dir: PathBuf, cache_size: u64, idle_timeout: Duration)
     };
     TorrentEngine {
         session,
-        settings: Mutex::new(settings),
+        settings: StdMutex::new(settings),
         idle_timeout,
         last_used: Arc::new(StdMutex::new(HashMap::new())),
         active_streams: Arc::new(StdMutex::new(HashMap::new())),
@@ -109,7 +113,7 @@ async fn add_seeded_to_engine(
     handle
 }
 
-async fn body_bytes(resp: Response) -> Vec<u8> {
+pub(super) async fn body_bytes(resp: Response) -> Vec<u8> {
     axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
         .await
         .expect("body")

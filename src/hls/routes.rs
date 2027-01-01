@@ -364,6 +364,34 @@ pub async fn hlsv2_probe(State(app): State<Shared>, RawQuery(q): RawQuery) -> Re
                     .and_then(|x| x.as_str())
                     .and_then(|x| x.parse::<u64>().ok())
                     .unwrap_or(0));
+            } else if kind == "attachment" {
+                let tag = |key: &str| -> Option<&str> {
+                    tags.as_object()?
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                        .and_then(|(_, v)| v.as_str())
+                };
+                let filename = tag("filename");
+                let mime = tag("mimetype")
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| {
+                        let ext = filename
+                            .and_then(|f| f.rsplit_once('.'))
+                            .map(|(_, e)| e.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        match (ext.as_str(), s.get("codec_name").and_then(|c| c.as_str())) {
+                            ("ttf", _) | (_, Some("ttf")) => "font/ttf",
+                            ("otf", _) | (_, Some("otf")) => "font/otf",
+                            ("ttc", _) => "font/collection",
+                            ("woff", _) => "font/woff",
+                            ("woff2", _) => "font/woff2",
+                            ("jpg" | "jpeg", _) => "image/jpeg",
+                            ("png", _) => "image/png",
+                            _ => "application/octet-stream",
+                        }
+                    });
+                o["filename"] = serde_json::json!(filename.unwrap_or(""));
+                o["mimeType"] = serde_json::json!(mime);
             }
             streams.push(o);
         }

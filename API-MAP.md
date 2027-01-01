@@ -18,8 +18,8 @@ Protocol notes describing the HTTP routes of the Stremio streaming server v4.23.
 | `/device-info` | GET | Hardware acceleration availability | no | **Native** |
 | `/get-https` | GET | HTTPS certificate endpoint | no | **Native**: obtains the Stremio certificate, returns `{ipAddress, domain, port}`; Node-compatible 500 when no cert |
 | `/hwaccel-profiler` | GET | Hardware acceleration profiling (VAAPI check) | no | **Native** |
-| `/create` | GET, POST | Create torrent from `from` (magnet/URL/hash) or `blob` (base64 `.torrent`) | torrents | **Native** (`librqbit`) |
-| `/{infoHash}/create` | GET, POST | Create/load torrent engine with `peerSearch` trackers & `onlyFiles` selection | yes | **Native** (`librqbit`) |
+| `/create` | GET, POST | Create torrent from `from` (magnet/URL/hash) or `blob` (hex `.torrent`, base64 also accepted) | torrents | **Native** (`librqbit`) |
+| `/{infoHash}/create` | GET, POST | Create/load torrent engine with `peerSearch` trackers & `onlyFiles` selection; `guessFileIdx` returns `guessedFileIdx` | yes | **Native** (`librqbit`) |
 | `/{infoHash}/{fileIdx}`, `/{infoHash}/{fileIdx}/{name}` | GET, HEAD | Stream torrent file (video, audio, or embedded subtitle) with HTTP `Range` / `206` | yes | **Native** (`librqbit`) |
 | `/{infoHash}/stats.json`, `/{infoHash}/{fileIdx}/stats.json` | GET | Per-torrent / per-file stats (including `subtitles` list) | yes | **Native** (`librqbit`) |
 | `/{infoHash}/remove`, `/removeAll` | GET, POST | Remove torrent(s) & clean cache (+ LRU `cacheSize` enforcement) | no | **Native** (`librqbit`) |

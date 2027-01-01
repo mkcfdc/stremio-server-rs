@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Persistent disk cache for converted HLS segments on `/hlsv2` and `/roku.m3u8`, bounded by `STREMIO_RS_SEGMENT_CACHE_MAX` (default 5 GiB, `0` disables) and `STREMIO_RS_SEGMENT_CACHE_TTL` (default 24 hours). Statistics are available at `/cache` and under `segmentCache` in `/stats.json`.
 
 ### Fixed
+- Official Stremio client compatibility: /device-info returns a list, torrent statistics include opts and guessedFileIdx, torrent creation honours guessFileIdx and accepts hex blobs, and /hlsv2/probe reports attachment filenames and MIME types. /settings lists LAN addresses for remote HTTPS and shows the current cache root.
 - Patched `librqbit` stream-permit deadlock (port of `ikatson/rqbit` PR #777) where opening 8+ concurrent streams stalled indefinitely, and woke idle peers on stream open / piece-boundary seeks.
 - Fixed next-episode prefetch to track actual bytes read rather than the end of open-ended `Range: bytes=0-` requests or short container tail probes; direct streams and `HEAD` requests now select only the requested file, and `HEAD` no longer opens a torrent stream.
 - NZB disk segment cache now survives server restarts; previously startup deleted it before rebuilding the index.

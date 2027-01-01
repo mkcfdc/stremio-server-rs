@@ -2939,6 +2939,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-pki-types",
+ "serde",
  "serde_json",
  "sha1",
  "tar",

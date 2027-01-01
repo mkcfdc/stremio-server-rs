@@ -102,6 +102,7 @@ fn build_router(app: Shared) -> Router {
         .route("/subtitles.vtt", get(routes::subtitles_vtt))
         .route("/subtitles.srt", get(routes::subtitles_srt))
         .route("/subtitlesTracks", get(routes::subtitles_tracks))
+        .route("/embedded/:track", get(routes::embedded_vtt))
         .route("/subtitleSignature", get(extras::subtitle_signature))
         .route("/opensubHash", get(routes::opensub_hash))
         .route("/tracks/:url", get(extras::tracks_route))

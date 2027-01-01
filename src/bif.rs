@@ -389,16 +389,15 @@ async fn run_bif_extraction(
     while (dur / interval as f64).ceil() as usize > MAX_BIF_FRAMES && interval < 30 {
         interval += 5;
     }
-    let count = ((dur / interval as f64).floor() as usize)
-        .max(1)
-        .min(MAX_BIF_FRAMES);
+    let count = ((dur / interval as f64).floor() as usize).clamp(1, MAX_BIF_FRAMES);
 
     let mut frames: Vec<Vec<u8>> = Vec::with_capacity(count);
     for i in 0..count {
-        if !immediate && crate::monitor::is_busy(app) {
-            if !wait_until_idle(app, Duration::from_secs(300)).await {
-                return Err("preempted by live playback".to_string());
-            }
+        if !immediate
+            && crate::monitor::is_busy(app)
+            && !wait_until_idle(app, Duration::from_secs(300)).await
+        {
+            return Err("preempted by live playback".to_string());
         }
         let ts = i as u64 * interval;
         let out = Command::new(&app.cfg.ffmpeg)

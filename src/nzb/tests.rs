@@ -876,7 +876,7 @@ async fn dense_check_stops_early_only_after_all_providers() {
     assert_eq!(r["available"], true);
     assert_eq!(r["requested"], 20);
     assert_eq!(r["present"], 20);
-    assert!(c1.load(Ordering::SeqCst) <= 2);
+    assert!(c1.load(Ordering::SeqCst) <= 4);
     assert_eq!(l1.lock().await.len(), 20);
     assert_eq!(*l2.lock().await, vec![format!("STAT:{}", ids[0])]);
 
@@ -1050,4 +1050,15 @@ async fn prewarm_stores_playback_segments_on_disk_and_skips_warm_or_active() {
         );
     }
     let _ = tokio::fs::remove_dir_all(&tmp).await;
+}
+
+#[test]
+fn availability_check_parallelism_leaves_pool_capacity() {
+    assert_eq!(check_workers(0, 32), 1);
+    assert_eq!(check_workers(1, 32), 1);
+    assert_eq!(check_workers(3, 32), 2);
+    assert_eq!(check_workers(20, 32), 10);
+    assert_eq!(check_workers(100, 32), 10);
+    assert_eq!(check_workers(20, 8), 4);
+    assert_eq!(check_workers(20, 1), 1);
 }

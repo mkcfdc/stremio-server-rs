@@ -364,6 +364,7 @@ async fn main() {
             if e.path().is_dir()
                 && e.file_name() != "torrents"
                 && e.file_name() != hls::segcache::CACHE_DIR_NAME
+                && e.file_name() != "nzb_segments"
             {
                 let _ = tokio::fs::remove_dir_all(e.path()).await;
             }

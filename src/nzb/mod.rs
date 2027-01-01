@@ -571,7 +571,25 @@ fn check_provider_pipeline(
             drop(report_tx);
         };
         let failover = async {
-            while let Some(first) = report_rx.recv().await {
+            use futures_util::StreamExt;
+            // Run backup checks concurrently so a slow backup lookup does not
+            // delay forwarding other missing articles.
+            let mut backups = futures_util::stream::FuturesUnordered::new();
+            let mut closed = false;
+            loop {
+                if closed && backups.is_empty() {
+                    break;
+                }
+                let first = tokio::select! {
+                    msg = report_rx.recv(), if !closed => match msg {
+                        Some(m) => m,
+                        None => {
+                            closed = true;
+                            continue;
+                        }
+                    },
+                    Some(()) = backups.next(), if !backups.is_empty() => continue,
+                };
                 let mut next = Vec::new();
                 let mut current = Some(first);
                 while let Some((i, r)) = current.take() {
@@ -591,19 +609,31 @@ fn check_provider_pipeline(
                     current = report_rx.try_recv().ok();
                 }
                 if !next.is_empty() {
-                    check_provider_pipeline(
+                    backups.push(check_provider_pipeline(
                         pool.clone(),
                         servers.clone(),
                         provider + 1,
                         next,
                         tx.clone(),
-                    )
-                    .await;
+                    ));
                 }
             }
         };
         tokio::join!(pipeline, failover);
     })
+}
+
+/// Some providers answer pipelined STAT commands one at a time. Spread small
+/// pipelines across pooled connections, leaving half of the pool for playback.
+fn check_workers(total: usize, max_conns: usize) -> usize {
+    let max = max_conns.clamp(1, 32);
+    let cap = (max / 2).clamp(1, 10);
+    let desired = if total > 6 {
+        total.div_ceil(2)
+    } else {
+        total.div_ceil(2)
+    };
+    desired.min(cap).min(total).max(1)
 }
 
 async fn check_articles(
@@ -613,15 +643,8 @@ async fn check_articles(
     deadline: Duration,
 ) -> CheckCounts {
     let total = mids.len();
-    // Two interleaved pipelines keep larger checks fast without opening many connections.
-    let workers = if total > 6 {
-        servers
-            .first()
-            .map(|s| s.max_conns.clamp(1, 2))
-            .unwrap_or(1)
-    } else {
-        1
-    };
+    let max_conns = servers.first().map(|s| s.max_conns).unwrap_or(1);
+    let workers = check_workers(total, max_conns);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<bool>>();
     let mut tasks = tokio::task::JoinSet::new();
     for w in 0..workers {

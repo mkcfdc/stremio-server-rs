@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Persistent disk cache for converted HLS segments on `/hlsv2` and `/roku.m3u8`, bounded by `STREMIO_RS_SEGMENT_CACHE_MAX` (default 5 GiB, `0` disables) and `STREMIO_RS_SEGMENT_CACHE_TTL` (default 24 hours). Statistics are available at `/cache` and under `segmentCache` in `/stats.json`.
 
 ### Fixed
+- NZB disk segment cache now survives server restarts; previously startup deleted it before rebuilding the index.
 - NZB/Usenet streams are now included in the existing stream counters, byte totals and send rate. HTTP errors on NZB routes are also counted.
 
 ## [0.3.0] - 2026-12-29

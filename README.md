@@ -208,7 +208,7 @@ The lockfile pins some crates so the project also builds with Rust 1.85.
 | `STREMIO_RS_NNTP_CONNECTIONS` | `8` | Max pooled NNTP connections per server (clamped `1..=32`) |
 | `STREMIO_RS_NNTP_SERVERS_FILE` | `<cache>/nntp_servers.json` | Optional mode-0600 JSON file listing one or more NNTP servers |
 | `STREMIO_RS_NZB_MEM_CACHE_MB` | `64` | Bounded L1 in-memory LRU cache for decoded NZB segments (`0` disables) |
-| `STREMIO_RS_NZB_DISK_CACHE_MB` | `512` | Bounded L2 disk LRU cache under `<cache>/nzb_segments` (`0` disables); rebuilt and pruned on startup |
+| `STREMIO_RS_NZB_DISK_CACHE_MB` | `512` | Bounded L2 disk LRU cache under `<cache>/nzb_segments` (`0` disables); preserved across restarts; rebuilt and pruned on startup |
 | `STREMIO_RS_NZB_CHECK_SAMPLES` | `20` | Default number of segments sampled by `/nzb/check` (1–100) |
 | `STREMIO_RS_NZB_PREWARM` | `true` | Enable `/nzb/prewarm`; set to `false` to disable |
 | `STREMIO_RS_NZB_PREWARM_MB` | `4` | Amount fetched by prewarming, in MiB (maximum 16; `0` disables) |
@@ -257,7 +257,7 @@ The images expose 12470. With host networking it is available directly. With pub
 ## Monitoring and Home Assistant
 
 - `GET /status`: compact JSON, suitable for Home Assistant's RESTful sensor (includes per-provider NNTP counters under `nzb.providers`).
-- `POST /nzb/check`: probes 20 evenly spaced segments, including the first and last, of the main video or RAR set via pipelined NNTP `STAT`. The request's `sample` field overrides the default (1–100). It stops at the first article confirmed missing on every configured provider.
+- `POST /nzb/check`: probes 20 evenly spaced segments, including the first and last, of the main video or RAR set, using up to 10 pooled connections (at most half of the provider's pool), via pipelined NNTP `STAT`. The request's `sample` field overrides the default (1–100). It stops at the first article confirmed missing on every configured provider.
 - `POST /nzb/prewarm` with `{"nzb": "..."}`: fetches the opening segments into the shared disk segment cache. Optional `bytes` changes the amount (maximum 16 MiB). Cached segments are reused; prewarming stops or is skipped during playback and for 5 seconds after an NZB playback request.
 - `GET /metrics`: the same data in Prometheus text format; every metric starts with `stremio_rs_`.
 

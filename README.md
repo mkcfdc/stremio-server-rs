@@ -423,8 +423,9 @@ Rerun on 2027-01-01 with the current build on a 6-vCPU machine with AVX2 (3-run 
 | Server memory under 4K load | about 121–129 MB | 7.6–7.8 MB (initial comparison) | 9.3–9.4 MiB |
 | Idle server memory | 90 MB | 7.0 MiB | 7.1 MiB |
 | `/settings` median latency | 2.00 ms | 1.42 ms | 7.39 ms |
+| `/settings` median latency, fixed build (back-to-back A/B, kept-alive) | — | 0.89 ms (December image) | 6.21 ms before fix → 0.93 ms fixed |
 
-Single-stream playback startup and forward seeks improved; three simultaneous conversions, `/settings`, warm probes and public-swarm torrent reads were slower than in the previous measurements. See the benchmark document for details. Node was measured in December 2026 and was not rerun.
+Single-stream playback startup and forward seeks improved. A back-to-back A/B on the same VM found that the `/settings` slowdown was real (a `hostname -I` subprocess on every request) and is fixed, and that sustained torrent throughput was limited by the torrent lookahead window and is improved by an adaptive window. The warm probe, `/stats.json`, concurrent conversion, memory and other torrent differences were measurement differences, run-to-run noise or public-swarm variance. See the benchmark document for details. Node was measured in December 2026 and was not rerun.
 
 ## Known limits
 

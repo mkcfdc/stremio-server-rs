@@ -113,6 +113,33 @@ Same 20-second Big Buck Bunny clip, scaled to 720p, libx264 ultrafast, CRF 23. M
 
 The AVX2 change improved this encoding test only slightly.
 
+## Follow-up A/B of the reported regressions (2027-01-01 evening)
+
+The January 1 rerun above compared numbers recorded at different times, on different hosts and under different swarm conditions. To separate real regressions from those differences, the old and new builds were run back to back on the same 6-vCPU VM (192.168.0.207), in separate test containers on the Docker bridge network, with the runs alternating between builds. Builds compared: `latest` (the December image, before the torrent streaming changes), `sha-77961d0` (torrent streaming fixes), `sha-3633ef2` / `sha-b3212a6` (the builds measured in the rerun above) and the fixed build. The Roku was idle and no production stream was active during the runs.
+
+| Reported change | Verdict | Cause and evidence |
+|---|---|---|
+| `/settings` p50 1.42 → 7.39 ms | **Real, fixed** | Since `831add1`, every `/settings` request spawned `hostname -I` to list LAN addresses (about 5–6 ms). The address list is now cached for 60 s, filled at startup and refreshed in the background. |
+| Warm `/hlsv2/probe` p50 1.24 → 2.38 ms | Methodology | Back to back, all builds measure the same: about 0.7 ms on a kept-alive connection and about 2.1 ms with a new connection per request. The earlier 1.24 ms came from a different host and client path (LXC localhost vs Docker bridge). |
+| `/stats.json` p50 1.27 → 2.23 ms | Methodology | Same as warm probe: 0.56–0.65 ms kept-alive on every build. With an active torrent, per-file `bufferedBytes` adds about 0.1 ms. |
+| 3 simultaneous 1080p `hlsv2` first segment 1,276 → 1,484 ms (legacy test 1,068 → 1,347 ms) | Noise / environment | Back to back with a threaded media server, `latest` 1,436 ms vs `3633ef2` 1,489 ms (5 alternating runs), within run-to-run spread of ±150 ms. |
+| Torrent cold `/create` 705 → 1,006 ms, cold first byte 0.53 → 1.15–1.37 s, tail read 3 → 167–205 ms | Swarm variance | Back to back, `3633ef2` matched or beat `77961d0` (cold `/create` 721 vs 757 ms, first byte 416 vs 624 ms, tail 59 vs 64 ms). No torrent streaming code changed between those builds except compatibility fields in `831add1`. A tail read takes about 3 ms only when the background tail prefetch has already finished. |
+| Short 64 KiB read then 8 s idle: 16.5 MiB downloaded | Not a regression | Before `77961d0` the same probe downloaded the whole torrent (about 263 MiB). 12–28 MiB is roughly 90–95% less, consistent with the earlier "91% less" result. The fixed build downloads about 1.25 MiB. |
+| Legacy torrent throughput 68.17 MB/s → 17.70 MiB/s | **Real trade-off, improved**; the 68 MB/s figure was not reproduced | `77961d0` made peers download only pieces inside each stream's lookahead window (`stream_only`), and the default 32 MiB window limited sustained throughput. The window is now adaptive: small bounded reads (up to 1 MiB, such as 64 KiB probes) use about two pieces, and larger or open-ended reads look ahead over the whole requested range (at least 64 MiB). |
+| Server memory under 4K load 7.6–7.8 MB → 9.3–9.4 MiB | Noise / methodology | Back to back after a 4K conversion: `latest` 7.83 MiB vs `3633ef2` 8.07 MiB. The 9.3 MiB sample was taken later in the same process after concurrency tests, and the old figure was in decimal MB. |
+| Binary size 11.45 → 12.93 MiB (+13%) | Feature growth | Release builds already use LTO, one codegen unit and symbol stripping. The growth comes from features added since v0.2.0 (HTTPS, monitoring, segment cache, NZB and archives, thumbnails, casting, subtitles, compatibility fixes). |
+
+### Fixed build, back to back (medians of alternating runs)
+
+| Metric | `latest` (December) | `sha-b3212a6` (before fix) | Fixed build |
+|---|---:|---:|---:|
+| `/settings` p50, kept-alive connection (3 rounds × 150 requests) | 0.89 ms | 6.21 ms | 0.93 ms |
+| `/settings` p50, new connection per request | 2.27 ms | 7.64 ms | 2.41 ms |
+| Big Buck Bunny sustained throughput, `Range: bytes=0-` (4 rounds) | 22.48 MiB/s (17.3–46.5) | 16.94 MiB/s (14.4–20.3) | 30.13 MiB/s (22.8–35.2) |
+| Big Buck Bunny 64 KiB read then 8 s idle, downloaded (2 rounds) | 262.5–263.5 MiB | 10.75–12.5 MiB | 1.25 MiB |
+
+Public-swarm throughput varies widely between rounds, so single runs should not be compared. Earlier alternating runs the same evening showed the same ordering: the fixed build was at or above `latest` and clearly above the unfixed build in most rounds (for example, full stream with no Range header, 5 rounds: `latest` 23.13, `3633ef2` 20.06, fixed 22.62 MiB/s; open-ended Range, 5 rounds: `latest` 31.61, `3633ef2` 19.54, fixed 24.33 MiB/s).
+
 ## Historical comparison: Node vs Rust (3-run medians)
 
 | Category | Metric | Node | `stremio-rs` | Former `roku-rs` | Speedup / Delta |

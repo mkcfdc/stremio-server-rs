@@ -449,6 +449,7 @@ async fn main() {
         )),
     });
     app.nzb.cache.init_disk_cache(&app.cfg.cache).await;
+    tokio::spawn(settings::warm_host_addresses());
     tokio::spawn(hls::reaper(app.clone()));
     tokio::spawn(hls::cache_worker(app.clone()));
     let router = build_router(app.clone());

@@ -9,7 +9,13 @@ use axum::{
     Json,
 };
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
+use tokio::sync::RwLock;
+
+const HOST_ADDR_CACHE_TTL: Duration = Duration::from_secs(60);
 
 pub const SERVER_VERSION: &str = "4.23.0-rs";
 
@@ -70,9 +76,9 @@ pub(crate) fn base_url_from_headers(headers: &HeaderMap, port: u16, secure: bool
     format!("{}://127.0.0.1:{}", scheme, port)
 }
 
-fn local_ipv4(addresses: &str) -> Vec<String> {
+fn local_ipv4(addresses: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for a in addresses.split_whitespace() {
+    for a in addresses {
         if let Ok(ip) = a.parse::<std::net::Ipv4Addr>() {
             if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
                 let ip = ip.to_string();
@@ -83,6 +89,63 @@ fn local_ipv4(addresses: &str) -> Vec<String> {
         }
     }
     out
+}
+
+type HostAddrCache = RwLock<Option<(Instant, Vec<String>)>>;
+
+static HOST_ADDR_REFRESHING: AtomicBool = AtomicBool::new(false);
+
+fn host_addr_cache() -> &'static HostAddrCache {
+    static CACHE: OnceLock<HostAddrCache> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+async fn cached_host_addresses() -> Vec<String> {
+    let lock = host_addr_cache();
+    {
+        let guard = lock.read().await;
+        if let Some((at, addrs)) = guard.as_ref() {
+            if at.elapsed() < HOST_ADDR_CACHE_TTL {
+                return addrs.clone();
+            }
+            // Expired: serve the previous list and refresh it off the request path.
+            let stale = addrs.clone();
+            drop(guard);
+            if !HOST_ADDR_REFRESHING.swap(true, Ordering::AcqRel) {
+                tokio::spawn(async {
+                    refresh_host_addresses().await;
+                    HOST_ADDR_REFRESHING.store(false, Ordering::Release);
+                });
+            }
+            return stale;
+        }
+    }
+    refresh_host_addresses().await
+}
+
+async fn refresh_host_addresses() -> Vec<String> {
+    let fresh: Vec<String> = match Command::new("hostname").arg("-I").output().await {
+        Ok(out) => String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let mut guard = host_addr_cache().write().await;
+    // Another request may have refreshed the cache while we waited for the write lock.
+    if let Some((at, addrs)) = guard.as_ref() {
+        if at.elapsed() < HOST_ADDR_CACHE_TTL {
+            return addrs.clone();
+        }
+    }
+    *guard = Some((Instant::now(), fresh.clone()));
+    fresh
+}
+
+/// Fill the host-address cache at startup so the first /settings request does not
+/// pay for spawning `hostname -I`.
+pub async fn warm_host_addresses() {
+    let _ = cached_host_addresses().await;
 }
 
 pub async fn get_settings(
@@ -105,11 +168,9 @@ pub async fn get_settings(
             }
         }
     }
-    if let Ok(out) = Command::new("hostname").arg("-I").output().await {
-        for ip in local_ipv4(&String::from_utf8_lossy(&out.stdout)) {
-            if !ips.contains(&ip) {
-                ips.push(ip);
-            }
+    for ip in local_ipv4(&cached_host_addresses().await) {
+        if !ips.contains(&ip) {
+            ips.push(ip);
         }
     }
     let mut remote_https = vec![serde_json::json!({"name": "Disabled", "val": ""})];
@@ -234,12 +295,7 @@ pub async fn cache_stats(State(app): State<Shared>) -> Response {
 }
 
 pub async fn network_info() -> Response {
-    let mut ifs = Vec::new();
-    if let Ok(out) = Command::new("hostname").arg("-I").output().await {
-        for ip in String::from_utf8_lossy(&out.stdout).split_whitespace() {
-            ifs.push(ip.to_string());
-        }
-    }
+    let ifs = cached_host_addresses().await;
     Json(serde_json::json!({"availableInterfaces": ifs})).into_response()
 }
 
@@ -256,3 +312,41 @@ pub async fn health() -> &'static str {
 }
 
 // ---------- relay and fallback proxy ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_ipv4_filters_loopback_link_local_ipv6_and_dedups() {
+        let addrs: Vec<String> = vec![
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.1.2",
+            "192.168.0.207",
+            "fe80::1",
+            "192.168.0.207",
+            "10.0.0.5",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(local_ipv4(&addrs), vec!["192.168.0.207", "10.0.0.5"]);
+    }
+
+    #[tokio::test]
+    async fn cached_host_addresses_is_fast_on_repeat_calls() {
+        // Warm the cache once, then 100 repeat reads should avoid subprocess spawns.
+        let first = cached_host_addresses().await;
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            let cur = cached_host_addresses().await;
+            assert_eq!(cur, first);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "cached_host_addresses took {:?} for 100 calls",
+            t0.elapsed()
+        );
+    }
+}

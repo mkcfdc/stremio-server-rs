@@ -22,6 +22,28 @@ use tokio_util::io::ReaderStream;
 const PREFETCH_THRESHOLD: f64 = 0.85;
 const PREFETCH_BYTES: u64 = 20 * 1024 * 1024;
 const TOUCH_INTERVAL: Duration = Duration::from_secs(2);
+const SMALL_RANGE_MAX_BYTES: u64 = 1024 * 1024;
+const MIN_PLAYBACK_LOOKAHEAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Choose a per-stream lookahead window based on the requested HTTP byte range.
+/// With `stream_only`, peers fetch only pieces inside active stream windows, so the
+/// window size bounds both over-fetch and pipelining depth.
+/// Small bounded probes (64 KiB header/tail reads, metadata probes) get a tight
+/// window of about two pieces so they do not pull megabytes they never read.
+/// Larger and open-ended playback reads look ahead over the whole requested range
+/// (at least 64 MiB), which restores full sequential throughput.
+pub(crate) fn stream_lookahead(len: u64, piece_len: u64) -> u64 {
+    if len <= SMALL_RANGE_MAX_BYTES {
+        let min_window = if piece_len > 0 {
+            piece_len.saturating_mul(2)
+        } else {
+            2 * 1024 * 1024
+        };
+        len.max(min_window)
+    } else {
+        len.max(MIN_PLAYBACK_LOOKAHEAD_BYTES)
+    }
+}
 
 struct PrefetchCtx {
     session: Arc<Session>,
@@ -349,7 +371,12 @@ impl TorrentEngine {
         self.maybe_prefetch_tail(&handle, &ih_low, file_idx, &fname, total, piece_len)
             .await;
 
-        let mut fstream = match handle.clone().stream(file_idx).await {
+        let lookahead = stream_lookahead(len, piece_len);
+        let mut fstream = match handle
+            .clone()
+            .stream_with_lookahead(file_idx, lookahead)
+            .await
+        {
             Ok(s) => s,
             Err(e) => {
                 return (
@@ -390,5 +417,41 @@ impl TorrentEngine {
         let stream = ReaderStream::with_capacity(tracked, 64 * 1024);
         b.body(Body::from_stream(stream))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
+}
+
+#[cfg(test)]
+mod lookahead_tests {
+    use super::*;
+
+    #[test]
+    fn small_probe_gets_tight_lookahead() {
+        // 64 KiB probe on 256 KiB piece torrent -> 512 KiB window (2 pieces)
+        assert_eq!(stream_lookahead(65_536, 262_144), 524_288);
+        // 64 KiB probe on 4 MiB piece torrent -> two pieces (8 MiB), still bounded
+        assert_eq!(stream_lookahead(65_536, 4 * 1024 * 1024), 8 * 1024 * 1024);
+        // 1 MiB bounded read is still treated as a probe
+        assert_eq!(stream_lookahead(1024 * 1024, 262_144), 1024 * 1024);
+    }
+
+    #[test]
+    fn playback_stream_gets_wide_lookahead() {
+        // 20 MiB bounded read -> at least 64 MiB
+        assert_eq!(
+            stream_lookahead(20 * 1024 * 1024, 262_144),
+            64 * 1024 * 1024
+        );
+        // 200 MiB bounded read -> the requested range
+        assert_eq!(
+            stream_lookahead(200 * 1024 * 1024, 262_144),
+            200 * 1024 * 1024
+        );
+        // 2 MiB bounded read -> at least 64 MiB
+        assert_eq!(stream_lookahead(2 * 1024 * 1024, 262_144), 64 * 1024 * 1024);
+        // 276 MiB full stream -> the whole requested range
+        assert_eq!(
+            stream_lookahead(276 * 1024 * 1024, 262_144),
+            276 * 1024 * 1024
+        );
     }
 }

@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Changed
+- `/settings` and `/network-info` cache the host LAN addresses for 60 seconds instead of spawning `hostname -I` on every request, which restores the previous `/settings` latency.
+- Torrent streams use an adaptive lookahead window: small bounded reads keep a tight window, while larger and open-ended playback reads look ahead over the requested range, improving sustained throughput while keeping the short-read bandwidth savings.
+- Documented a back-to-back A/B of the January 1 benchmark regressions in [BENCHMARK.md](BENCHMARK.md).
 - Reran the benchmark suites on an AVX2 host and documented current results, including slower API requests, torrent reads and concurrent conversions; see [BENCHMARK.md](BENCHMARK.md).
 
 ### Added

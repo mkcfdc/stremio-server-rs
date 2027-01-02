@@ -9,7 +9,111 @@ All HLS tests use locally generated synthetic MKV samples (`1080p HEVC + AC3 6ch
 
 ---
 
-## Node vs Rust (3-run medians)
+## Current production build (2027-01-01)
+
+Measured on the same 6-vCPU Linux VM after enabling AVX2 (x86-64-v3), using the production image for commit `3633ef2` in a separate test container on a bridge network and separate port. Tests ran while no viewer was playing and paused for other heavy work; interrupted stages were rerun. Media tests used generated files, NZB tests used a local mock NNTP server, and torrent tests used the same public Creative Commons torrents as before. The persistent converted-segment cache was disabled except in the segment-cache test. The official Node server was not rerun; its historical results remain below.
+
+### Production benchmark suite
+
+Compared with the v0.2.0 results below, using `bench/prod-bench.py`. A positive change means the new value is higher. Each Roku measurement was followed, outside the timed interval, by a call to `/stop`, because the current server enforces the limit of 4 concurrent conversions and the original script left Roku jobs open (the fifth job returned HTTP 503).
+
+| Metric | Previous (v0.2.0) | Current (3633ef2) | Change |
+|---|---:|---:|---:|
+| Idle server memory | 7.0 MiB | 7.1 MiB | +0.8% |
+| Peak server memory, 3 concurrent 1080p conversions + torrent | 20.0 MiB | 19.8 MiB | -1.0% |
+| Peak ffmpeg memory | 592.8 MiB | 478.3 MiB | -19.3% |
+| hlsv2 first segment, 1080p | 1,221.6 ms | 949.5 ms | -22.3% |
+| hlsv2 first segment, 4K + TrueHD | 1,844.2 ms | 1,635.1 ms | -11.3% |
+| Roku first segment, 1080p | 1,039.6 ms | 844.9 ms | -18.7% |
+| Roku first segment, 4K + TrueHD | 2,036.6 ms | 1,649.1 ms | -19.0% |
+| hlsv2 seek to 6:00, 10-minute file | 487.2 ms | 439.5 ms | -9.8% |
+| Roku seek to 6:00, 10-minute file | 485.5 ms | 474.9 ms | -2.2% |
+| 3 simultaneous 1080p hlsv2 conversions, first segment | 1,275.8 ms | 1,484.0 ms | +16.3% |
+| Cold /hlsv2/probe | 197.4 ms | 26.6 ms | -86.5% |
+| Warm /hlsv2/probe p50 | 1.24 ms | 2.38 ms | +91.9% |
+| /settings p50 | 1.42 ms | 7.39 ms | +420.5% |
+| /stats.json p50 | 1.27 ms | 2.23 ms | +75.9% |
+| Big Buck Bunny cold /create | 705.4 ms | 1,005.7 ms | +42.6% |
+| Big Buck Bunny warm /create | 4.10 ms | 4.55 ms | +11.0% |
+| Big Buck Bunny Range 0–65535 | 477.7 ms | 636.5 ms | +33.2% |
+| Server binary size | 11.45 MiB | 12.93 MiB | +12.9% |
+
+Single-stream conversion startup and forward seeks are faster, while three simultaneous conversions took longer. API requests are slower: `/settings` p95 was 8.43 ms and `/stats.json` p95 was 2.99 ms. The torrent readings were also slower in this run; torrent results depend on the public swarm.
+
+### Earlier API, concurrency and torrent tests
+
+From `bench-part1.py` and `bench-part2.py`. The minimal server image does not include `ps` or `top`, so process memory and CPU were read from `/proc`. The torrent throughput test used Python instead of `curl`, which is also absent from the image.
+
+| Metric | Previous Rust result | Current (3633ef2) |
+|---|---:|---:|
+| /settings p50 / p95 | 1.00 / 1.08 ms | 7.40 / 9.00 ms |
+| /stats.json p50 / p95 | 2.49 / 2.91 ms (with Node fallback) | 2.10 / 2.60 ms |
+| /hlsv2/probe p50 / p95 | 224.4 / 247.7 ms (before caching) | 2.24 / 2.60 ms |
+| 2 simultaneous transcodes | 1,056.3 ms | 1,067.6 ms |
+| 3 simultaneous transcodes | 1,068.0 ms | 1,347.0 ms |
+| Server memory under 4K load | 7.6–7.8 MB | 9.3–9.4 MiB |
+| hlsv2 seek to 30:00, 45-minute file | 668 ms | 427.3 ms |
+| Roku seek to 30:00, 45-minute file | 701 ms | 426.1 ms |
+| Legacy torrent test: cold /create | 432.3 ms | 954.5 ms |
+| Legacy torrent test: warm /create | 2.4 ms | 4.8 ms |
+| Legacy torrent test: Range 0–65535 | 1,089.9 ms | 820.7 ms |
+| Legacy torrent test: mid-file seek (50 MiB) | 369.2 ms | 270.9 ms |
+| Legacy torrent test: throughput | 68.17 MB/s | 17.70 MiB/s |
+
+The older multi-video torrent test (mid-file cold-swarm seek and next-episode prefetch) was not rerun.
+
+### Torrent streaming
+
+The torrent suite used in `77961d0` read from Sintel and Big Buck Bunny (3 runs each) and opened 10 concurrent Tears of Steel streams. Download rate was limited to 12 MiB/s, as in the earlier test. The earlier figures are the representative values recorded that morning.
+
+| Metric | Earlier on 2027-01-01 | Current (3633ef2) |
+|---|---:|---:|
+| 10 concurrent streams | 2/10 before the fix; 10/10 after | 10/10 |
+| Cold first byte | 1.2 s before; 0.53 s after | Sintel 1.15 s; Big Buck Bunny 1.37 s |
+| Tail read | 747 ms before; 3 ms after | Sintel 167.4 ms; Big Buck Bunny 205.0 ms |
+| Short 64 KiB read, then 8 s idle | 91% less bandwidth after the fix | 16.5 MiB downloaded; 16.8 MiB on disk |
+| Median torrent seek | — | Sintel 435.7 ms; Big Buck Bunny 389.8 ms |
+
+All 10 concurrent streams worked, but cold starts and tail reads were considerably slower than the earlier measurements after the torrent fix. The earlier low-latency results were not reproduced in this run.
+
+### NZB streaming
+
+The earlier NZB test used cached NZB files and real Usenet providers. This rerun used the same request sequence with generated 350 MiB files and a local mock NNTP server adding 30 ms per article request, so the rerun is not directly comparable with the real-provider timings. Both the earlier build (`3d044c2`) and the current build were run against the same mock. All cross-volume RAR reads returned the expected bytes. The synthetic RAR fixture was given the standard first-volume flag, which the current completeness checks require.
+
+| Metric | Earlier, real provider (3d044c2) | After NZB changes, real provider | Current rerun, mock (3d044c2) | Current rerun, mock (3633ef2) |
+|---|---:|---:|---:|---:|
+| Median seek (9 seeks) | 2,080.6 ms | 252.8 ms | 57.5 ms | 48.6 ms |
+| Seek p90 | 2,190.6 ms | 423.4 ms | 63.2 ms | 51.9 ms |
+| Connections opened across 9 seeks | 29 | 7 | 19 | 7 |
+| Cold first byte after HEAD | 1,182.4 ms | 225.5 ms | 55.0 ms | 55.4 ms |
+| Demand read during background checks | 2,384.1 ms | 1,642.2 ms | 70.2 ms | 52.9 ms |
+| 1 MiB across RAR volume boundary | 201.2 ms | 154.7 ms | 220.8 ms | 153.7 ms |
+
+### Converted-segment cache rerun
+
+`bench/segment-cache.py`, current build with the cache disabled versus a 2 GiB cache. Medians of 3 runs. The 10-minute 1080p HEVC + AC-3 input was made by repeating a generated 20-second clip without re-encoding, rather than generating the entire clip as in the original script.
+
+| Metric (previous → current) | hlsv2, cache off | hlsv2, cache on | Roku, cache off | Roku, cache on |
+|---|---:|---:|---:|---:|
+| Cold playlist | 383.0 → 838.8 ms | 380.1 → 741.0 ms | 381.8 → 838.9 ms | 382.9 → 831.5 ms |
+| Seek back to an already-converted segment, same job | 2.8 → 4.8 ms | 9.8 → 15.8 ms | 3.3 → 5.5 ms | 7.2 → 12.0 ms |
+| New job: seek to a previously converted segment (5:04) | 376.4 → 893.0 ms | 2.7 → 13.0 ms | 378.1 → 899.2 ms | 2.4 → 13.1 ms |
+| Seek forward, then back to a previously converted segment | 383.0 → 841.2 ms | 12.8 → 17.4 ms | 383.3 → 890.8 ms | 9.5 → 13.9 ms |
+| Replay after job destruction: playlist | 385.1 → 820.0 ms | 86.0 → 20.9 ms | 380.0 → 818.5 ms | 82.4 → 18.9 ms |
+| Replay after job destruction: playlist + first 30 s | 1,845.8 → 3,961.4 ms | 112.1 → 191.4 ms | 1,704.4 → 4,154.8 ms | 106.4 → 181.5 ms |
+| Replay: CPU time over a 5 s window | 32.02 → 25.57 s | 0.11 → 0.15 s | 32.63 → 25.13 s | 0.11 → 0.13 s |
+
+### x264 encoding and AVX2
+
+Same 20-second Big Buck Bunny clip, scaled to 720p, libx264 ultrafast, CRF 23. Mean of 3 runs after one warm-up.
+
+| x86-64-v2-AES (no AVX2) | After switching to x86-64-v3 | Current rerun (x86-64-v3) |
+|---:|---:|---:|
+| 67.0 fps | 69.3 fps | 67.6 fps |
+
+The AVX2 change improved this encoding test only slightly.
+
+## Historical comparison: Node vs Rust (3-run medians)
 
 | Category | Metric | Node | `stremio-rs` | Former `roku-rs` | Speedup / Delta |
 |---|---|---:|---:|---:|---|

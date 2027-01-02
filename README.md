@@ -412,16 +412,19 @@ A Roku channel points its conversions at `<server URL>/roku.m3u8`.
 
 ## Benchmarks
 
-Measured against the official Node streaming server v4.23.0 on the same machine with the same synthetic inputs (3-run medians, CPU encoding). Full results and caveats are in [BENCHMARK.md](BENCHMARK.md).
+Rerun on 2027-01-01 with the current build on a 6-vCPU machine with AVX2 (3-run medians, CPU encoding). Full results, earlier comparisons and caveats are in [BENCHMARK.md](BENCHMARK.md).
 
-| Test | Node | Rust |
-|---|---:|---:|
-| `hlsv2` first segment, 1080p HEVC | 7.7 s | 1.0 s |
-| `hlsv2` first segment, 4K HEVC + TrueHD | 13.9 s | 1.5 s |
-| Roku route first segment, 1080p | 20.5 s | 0.8 s |
-| Roku route first segment, 4K | 45.8 s | 1.7 s |
-| Server memory under 4K load | about 121–129 MB | about 8 MB |
-| 2–3 conversions at once | fails (HTTP 500) | about 1.1 s each |
+| Test | Node (December 2026) | Previous Rust (v0.2.0) | Current Rust (2027-01-01) |
+|---|---:|---:|---:|
+| `hlsv2` first segment, 1080p HEVC | 7.7 s | 1.22 s | 0.95 s |
+| `hlsv2` first segment, 4K HEVC + TrueHD | 13.9 s | 1.84 s | 1.64 s |
+| Roku route first segment, 1080p | 20.5 s | 1.04 s | 0.84 s |
+| Roku route first segment, 4K | 45.8 s | 2.04 s | 1.65 s |
+| Server memory under 4K load | about 121–129 MB | 7.6–7.8 MB (initial comparison) | 9.3–9.4 MiB |
+| Idle server memory | 90 MB | 7.0 MiB | 7.1 MiB |
+| `/settings` median latency | 2.00 ms | 1.42 ms | 7.39 ms |
+
+Single-stream playback startup and forward seeks improved; three simultaneous conversions, `/settings`, warm probes and public-swarm torrent reads were slower than in the previous measurements. See the benchmark document for details. Node was measured in December 2026 and was not rerun.
 
 ## Known limits
 

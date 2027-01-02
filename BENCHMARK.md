@@ -271,3 +271,19 @@ Measured with `bench/segment-cache.py` on a generated 10-minute 1080p HEVC (24 f
 The initial pass watched the first 60 seconds, seeked to 5:00 and converted several more segments before the job was destroyed. The replay then requested the first 30 seconds. Within the same job, the previous server already kept converted segments, so seeking back there was already fast; the cached path is a few milliseconds slower in that case because it reads and verifies the persistent copy.
 
 Continuity check: playback crossing from cached segments into a newly converted gap and back into cached segments kept video and audio timestamps continuous. Re-encoded video starts each 2-second segment with a forced keyframe.
+
+---
+
+## Disc-image streaming (ISO / IMG / BIN / BDMV / VIDEO_TS / stored RAR4) — 2027-01-01
+
+Measured against `stremio-rs` release binary on localhost HTTP Range (warm page cache, `libx264` `ultrafast`, 2 s Roku VOD HLS segments) using public-domain / Creative Commons test discs (`bbb_bd.iso` 1.5 GB UDF, `bbb_dvd.iso` / `.img` / `.bin` 389 MB 2-title DVD, `notld.iso` 2.45 GB DVD, and a 4-volume stored RAR4 set of `bbb_dvd.iso`). Real Usenet/NNTP playback adds article fetch latency on top of these numbers.
+
+| Case | Mode | Main-title detect (HTTP) | Start + first HLS segment | Mid-file seek |
+|---|---|---:|---:|---:|
+| Blu-ray ISO (`bbb_bd.iso`, 2 playlists → `00001.mpls`, 634.68 s) | H.264 stream copy | 8.3 ms | 0.104 s | 0.413 s (at 500 s) |
+| DVD ISO (`notld.iso`, 2.45 GB, 5711.33 s) | MPEG-2 → H.264 transcode | 3.4 ms | 0.212 s | 0.312 s (at 3600 s) |
+| DVD ISO (`bbb_dvd.iso`, 2 titles → title 2, 634.03 s) | MPEG-2 → H.264 transcode | 3.4 ms | 0.212 s | 0.310 s (at 300 s) |
+| DVD ISO inside 4-volume stored RAR4 (HTTP Range joined) | MPEG-2 → H.264 transcode | 5.8 ms | 0.287 s | 0.269 s (at 400 s) |
+| DVD MODE1/2352 BIN/CUE (`bbb_dvd.bin`, HTTP Range) | MPEG-2 → H.264 transcode | 4.2 ms | 0.289 s | 0.261 s (at 300 s) |
+
+Local file / bare folder main-title detection took 0.5–2.1 ms. Virtual title streams matched the source clips/VOBs byte-for-byte across ISO, IMG, BIN/2352, bare BDMV/VIDEO_TS folders, and 4-volume stored RAR4.

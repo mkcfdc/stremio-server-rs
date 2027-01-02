@@ -66,6 +66,7 @@ pub(crate) async fn spawn_test_server_with(
         torrents: None,
         casting: casting::CastingManager::new(relay_client),
         archives: archives::ArchiveManager::new(),
+        disc: Arc::new(crate::disc::DiscManager::new()),
         nzb: nzb::NzbManager::new(),
         probe_cache: hls::ProbeCache::new(),
         hw_disabled: std::sync::atomic::AtomicBool::new(false),

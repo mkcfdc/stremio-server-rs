@@ -9,7 +9,7 @@
 
 mod compat;
 mod stream;
-mod util;
+pub(crate) mod util;
 
 #[cfg(test)]
 #[allow(dead_code)]

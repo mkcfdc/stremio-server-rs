@@ -294,13 +294,31 @@ pub async fn hlsv2_probe(State(app): State<Shared>, RawQuery(q): RawQuery) -> Re
     if let Some(cached) = app.probe_cache.get(&cache_key).await {
         return Json(cached).into_response();
     }
+    let disc_resolved = match app.disc.resolve_if_disc(&app, &url).await {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let probe_url = disc_resolved
+        .as_ref()
+        .map(|d| d.virtual_url.clone())
+        .unwrap_or(url);
     let v = if let Some(raw) = app.probe_cache.get_raw(&cache_key).await {
         raw
     } else {
         let token = random_token();
-        app.tokens.lock().await.insert(token.clone(), url);
-        let res = ffprobe_json(&app, &token).await;
+        app.tokens.lock().await.insert(token.clone(), probe_url);
+        let mut res = ffprobe_json(&app, &token).await;
         app.tokens.lock().await.remove(&token);
+        if let (Some(ref d), Some(ref mut raw)) = (&disc_resolved, &mut res) {
+            if d.duration_secs > 0.0 {
+                if let Some(fmt) = raw.get_mut("format").and_then(|f| f.as_object_mut()) {
+                    fmt.insert(
+                        "duration".to_string(),
+                        serde_json::json!(format!("{:.6}", d.duration_secs)),
+                    );
+                }
+            }
+        }
         let Some(raw) = res else {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,

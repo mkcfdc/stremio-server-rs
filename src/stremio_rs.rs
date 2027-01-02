@@ -12,6 +12,7 @@ mod bif;
 mod casting;
 mod castv2;
 mod config;
+pub(crate) mod disc;
 mod extras;
 mod ftp;
 mod hls;
@@ -54,6 +55,7 @@ pub struct App {
     pub torrents: Option<Arc<torrent::TorrentEngine>>,
     pub casting: Arc<casting::CastingManager>,
     pub archives: Arc<archives::ArchiveManager>,
+    pub disc: Arc<disc::DiscManager>,
     pub nzb: Arc<nzb::NzbManager>,
     pub probe_cache: hls::ProbeCache,
     /// Set after a hardware encoder fails; later jobs then use libx264.
@@ -175,6 +177,11 @@ fn build_router(app: Shared) -> Router {
         .route("/s/:id/:name", get(hls::routes::roku_segment))
         .route("/stop", get(hls::routes::stop_all))
         .route("/src/:token", get(proxy::relay).head(proxy::relay))
+        .route("/disc/open", get(disc::disc_open))
+        .route(
+            "/disc/:key/:name",
+            get(disc::stream::serve_disc_stream).head(disc::stream::serve_disc_stream),
+        )
         // Archive routes: /zip, /tar, /tgz, /rar, /7zip
         .route(
             "/zip/create",
@@ -434,6 +441,7 @@ async fn main() {
         torrents,
         casting: casting_mgr,
         archives: archives::ArchiveManager::new(),
+        disc: Arc::new(disc::DiscManager::new()),
         nzb: nzb::NzbManager::new(),
         probe_cache: hls::ProbeCache::new(),
         hw_disabled: std::sync::atomic::AtomicBool::new(false),

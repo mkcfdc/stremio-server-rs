@@ -2,7 +2,7 @@
 //! single- and multi-volume RAR4 and RAR5 archives over NZB/NNTP.
 
 use super::nntp::Priority;
-use super::parser::{has_sample_token, is_video};
+use super::parser::{has_sample_token, is_disc_image, is_video};
 use super::stream::{
     probe_file, probe_file_with_priority, read_bytes_at, read_bytes_at_with_priority,
     read_chunk_at, NzbFileMeta,
@@ -67,6 +67,7 @@ pub struct RarArchive {
 pub enum RarProbeError {
     NotRar(String),
     Unsupported(String),
+    CompressedDisc(String),
     /// The volume set is missing volumes or out of order.
     Incomplete(String),
     Io(String),
@@ -75,7 +76,11 @@ pub enum RarProbeError {
 impl std::fmt::Display for RarProbeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotRar(s) | Self::Unsupported(s) | Self::Incomplete(s) | Self::Io(s) => {
+            Self::NotRar(s)
+            | Self::Unsupported(s)
+            | Self::CompressedDisc(s)
+            | Self::Incomplete(s)
+            | Self::Io(s) => {
                 write!(f, "{}", s)
             }
         }
@@ -432,7 +437,14 @@ fn pick_target_entry(entries: &[RarFileEntry]) -> Option<&RarFileEntry> {
     if let Some(best) = videos.into_iter().max_by_key(|e| e.unp_size) {
         return Some(best);
     }
-    // No real video inside: do not fall back to a sample clip.
+    if let Some(best) = entries
+        .iter()
+        .filter(|e| is_disc_image(&e.name) && !has_sample_token(&e.name))
+        .max_by_key(|e| e.unp_size)
+    {
+        return Some(best);
+    }
+    // No real video or disc image inside: do not fall back to a sample clip.
     entries
         .iter()
         .filter(|e| !has_sample_token(&e.name))
@@ -523,6 +535,12 @@ pub(super) async fn probe_rar_archive(
         ));
     }
     if !target.stored {
+        if is_disc_image(&target.name) {
+            return Err(RarProbeError::CompressedDisc(
+                "disc image is inside a compressed RAR archive and cannot be streamed on demand"
+                    .into(),
+            ));
+        }
         return Err(RarProbeError::Unsupported(
             "compressed RAR archive cannot be streamed on demand (only store-mode RAR is supported)"
                 .into(),

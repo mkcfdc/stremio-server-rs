@@ -20,6 +20,11 @@ pub fn is_media_name(name: &str) -> bool {
         || lower.ends_with(".avi")
         || lower.ends_with(".mov")
         || lower.ends_with(".ts")
+        || lower.ends_with(".m2ts")
+        || lower.ends_with(".vob")
+        || lower.ends_with(".iso")
+        || lower.ends_with(".img")
+        || lower.ends_with(".bin")
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]

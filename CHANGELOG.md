@@ -7,6 +7,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Pure-Rust disc-image streaming (`src/disc/`) with zero external GPL/LGPL dependencies and no ffmpeg rebuild:
+  - Detects ISO 9660 (`CD001`), UDF 1.02–2.60 (including Type 2 Metadata Partitions), ISO+UDF bridge, raw 2352-byte BIN/CUE (MODE1 and MODE2/XA Form 1), and bare `BDMV`/`VIDEO_TS` folders.
+  - Blu-ray main-title selection: parses `BDMV/PLAYLIST/*.mpls`, picks the longest playlist, and joins multi-clip `BDMV/STREAM/*.m2ts` extents in order.
+  - DVD main-title selection: parses `VIDEO_TS.IFO` (`TT_SRPT`) and `VTS_xx_0.IFO` (`PGCIT`), picks the longest title, maps multi-cell ranges onto `VTS_xx_1..9.VOB`, skips menu VOBs (`*_0.VOB`) and secondary angles.
+  - Virtual HTTP Range endpoints (`GET /disc/open?url=...`, `GET/HEAD /disc/:key/:name`) wired into `/roku.m3u8`, `/hlsv2/:id/master.m3u8`, and `/hlsv2/probe` with duration taken from MPLS/IFO rather than the demuxer, and skipping full-file packet probing on unindexed disc streams.
+  - Works over local files/folders, HTTP Range, NZB, torrent, and stored single-/multi-volume RAR sets.
+  - Selection hooks in NZB, RAR/7z/zip containers, archives, and torrents recognize `.iso`/`.img`/`.bin` while preserving existing priority for normal video files.
+  - Clear HTTP `422 Unprocessable Entity` with `X-Disc-Error` header (`encrypted` for AACS/CSS discs, `compressed-archive` for disc images inside compressed RAR/7z/zip archives).
+
 ### Changed
 - Faster torrent seeks via pinned [`mkcfdc/rqbit`](https://github.com/mkcfdc/rqbit) (`7b8518cf`): ported `ikatson/rqbit` PR #702 (1× urgent-piece steal from slower peers, missing-chunk filtering, owner check before adding requests), added libtorrent-style multi-peer urgent piece fetching (up to 3 peers per urgent piece with varied chunk order, helper promotion on peer disconnect, and request cancellation on completion), and opened ranged/tail streams directly at the seek offset (`stream_at_with_lookahead`) so idle peers wake on the target piece immediately. In two alternating A/B sessions on Big Buck Bunny (30 uncached mid-file seeks per build each), seek first-byte latency dropped from 611.8 ms to 241.5 ms p50 and from 1,695.4 ms to 395.3 ms p90 in the first session, and from 601.0 ms to 306.4 ms p50 and from 1,753.4 ms to 554.3 ms p90 in the second. Sustained throughput did not regress, and the short-read bandwidth saving is unchanged; see [BENCHMARK.md](BENCHMARK.md).
 - `/settings` and `/network-info` cache the host LAN addresses for 60 seconds instead of spawning `hostname -I` on every request, which restores the previous `/settings` latency.

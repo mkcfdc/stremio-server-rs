@@ -244,6 +244,16 @@ pub(super) fn pick_container_entry(
     {
         return Some(p);
     }
+    if let Some((p, _)) = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            super::parser::is_disc_image(&e.name) && !super::parser::has_sample_token(&e.name)
+        })
+        .max_by_key(|(_, e)| e.size)
+    {
+        return Some(p);
+    }
     entries
         .iter()
         .enumerate()

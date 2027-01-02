@@ -16,7 +16,7 @@ mod diag;
 #[cfg(test)]
 mod monitor_tests;
 mod nntp;
-mod parser;
+pub(crate) mod parser;
 mod prewarm;
 pub use prewarm::nzb_prewarm;
 mod rar;
@@ -454,6 +454,12 @@ async fn stream_container(
         return archive_error("no-playable-file", "archive contains no playable file");
     };
     let target = info.entries[sel].clone();
+    if !target.stored && crate::disc::detect::is_disc_extension(&target.name) {
+        return crate::disc::DiscError::CompressedArchive(
+            "disc image is inside a compressed archive and cannot be streamed on demand".into(),
+        )
+        .into_response();
+    }
     if !target.stored || target.encrypted || info.header_encrypted {
         // Compressed or encrypted: keep the existing extract behaviour.
         register_extract_archive(app, key, label, &vols, headers).await;
@@ -1370,6 +1376,9 @@ async fn nzb_stream_inner(
                             .store(obfuscated, std::sync::atomic::Ordering::Relaxed);
                         *entry.rar_archive.lock().await = Some(arc.clone());
                         arc
+                    }
+                    Err(RarProbeError::CompressedDisc(msg)) => {
+                        return crate::disc::DiscError::CompressedArchive(msg).into_response();
                     }
                     Err(RarProbeError::Unsupported(msg)) => {
                         return archive_error("unsupported-archive", msg);

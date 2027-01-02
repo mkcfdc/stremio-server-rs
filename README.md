@@ -12,6 +12,7 @@ The server reports `serverVersion` as `4.23.0-rs` in `GET /settings` so clients 
 
 ## Features
 
+- **Disc-image streaming (Blu-ray & DVD)** — pure-Rust ISO 9660, UDF 1.02–2.60 (incl. Metadata Partitions), raw 2352-byte BIN/CUE, and bare `BDMV`/`VIDEO_TS` folder reader. Picks the longest MPLS playlist or DVD title, joins multi-clip/multi-cell extents into an internal HTTP Range stream (`/disc/open`, `/disc/:key/:name`), and feeds the existing HLS pipeline over local files, HTTP Range, NZB, torrent, or stored multi-volume RAR sets. Returns HTTP `422` (`X-Disc-Error`) for AACS/CSS-encrypted discs or ISOs inside compressed archives.
 - **Drop-in protocol compatibility** with streaming server v4.23.0: settings, heartbeat, stats, torrents, HLS conversion, subtitles, archives, FTP, Usenet (NZB), casting and the HTTP proxy. See [API-MAP.md](API-MAP.md).
 - **Native BitTorrent streaming** with a streaming-tuned [`librqbit`](https://github.com/mkcfdc/rqbit) fork: only the file being played is selected and downloaded inside an active playback lookahead window (`stream_only`), the last piece of video files is prefetched once at start for MP4 `moov`/MKV `Cues` headers, idle torrents pause automatically, DHT state persists in the cache volume, and the next video file is prefetched once actual playback passes 85%.
 - **HLS conversion** (`/hlsv2/*`): full-length VOD playlists with 2 s segments. Requesting a segment that is not encoded yet (a far seek) restarts ffmpeg at that point, so forward and backward seeks are fast.

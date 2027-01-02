@@ -475,6 +475,10 @@ pub(super) fn is_video(name: &str) -> bool {
     .any(|e| n.ends_with(e))
 }
 
+pub(super) fn is_disc_image(name: &str) -> bool {
+    crate::disc::detect::is_disc_extension(name)
+}
+
 /// True when "sample" appears as its own token in the file name, e.g.
 /// "movie-sample.mkv", "movie.sample.mkv" or "Sample/movie.mkv".
 /// Unlike is_sample_like, this ignores the size: 1080p samples are often larger than 50 MiB.
@@ -497,7 +501,7 @@ pub(super) fn is_sample_like(name: &str, estimated_size: u64) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum PlaybackPick {
+pub(crate) enum PlaybackPick {
     Index(usize),
     /// The only playable content is a sample clip.
     OnlySample,
@@ -508,7 +512,7 @@ pub(super) enum PlaybackPick {
 /// Order: largest video whose name is not a sample, then the first RAR volume
 /// (the real video is often packed), then the largest other non-recovery file
 /// that is not a sample. A sample is never chosen while a real video or RAR exists.
-pub(super) fn pick_playback_file(files: &[NzbFile]) -> PlaybackPick {
+pub(crate) fn pick_playback_file(files: &[NzbFile]) -> PlaybackPick {
     if let Some((i, _)) = files
         .iter()
         .enumerate()
@@ -522,6 +526,14 @@ pub(super) fn pick_playback_file(files: &[NzbFile]) -> PlaybackPick {
         .enumerate()
         .filter(|(_, f)| archive_type_of(&f.name) == Some("rar"))
         .min_by_key(|(_, f)| rar_volume_sort_key(&f.name))
+    {
+        return PlaybackPick::Index(i);
+    }
+    if let Some((i, _)) = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| is_disc_image(&f.name) && !has_sample_token(&f.name))
+        .max_by_key(|(_, f)| f.estimated_size)
     {
         return PlaybackPick::Index(i);
     }

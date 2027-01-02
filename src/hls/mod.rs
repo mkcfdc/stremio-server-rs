@@ -123,6 +123,20 @@ pub(super) async fn ensure_copy_segments(app: &Shared, id: &str) {
     if done || !probe.ok || probe.duration <= 0.0 || !video_copy_ok(&probe, &app.cfg, &query) {
         return;
     }
+    // Unindexed MPEG-TS / VOB disc streams have no packet index; scanning all packets
+    // with ffprobe would download the entire multi-gigabyte disc image on startup.
+    let is_disc_src = app
+        .tokens
+        .lock()
+        .await
+        .get(&token)
+        .is_some_and(|u| u.contains("/disc/"));
+    if is_disc_src {
+        if let Some(j) = app.jobs.lock().await.get_mut(id) {
+            j.copy_segments_done = true;
+        }
+        return;
+    }
     let starts = probe_copy_segments(app, &local_src(app, &token)).await;
     let mut jobs = app.jobs.lock().await;
     if let Some(j) = jobs.get_mut(id) {
@@ -1318,10 +1332,18 @@ pub(super) async fn start_job_for(
             return Ok(j.dir.clone());
         }
     }
-    let token = register_token(app, url.to_string()).await;
+    let disc_resolved = match app.disc.resolve_if_disc(app, url).await {
+        Ok(r) => r,
+        Err(e) => return Err(e.into_response()),
+    };
+    let effective_url = disc_resolved
+        .as_ref()
+        .map(|d| d.virtual_url.clone())
+        .unwrap_or_else(|| url.to_string());
+    let token = register_token(app, effective_url).await;
     let t0 = Instant::now();
     let probe_key = ProbeCache::key_for_url(url);
-    let (p, probe_cached) = if let Some(raw) = app.probe_cache.get_raw(&probe_key).await {
+    let (mut p, probe_cached) = if let Some(raw) = app.probe_cache.get_raw(&probe_key).await {
         (summarize(&raw), true)
     } else {
         match ffprobe_json(app, &token).await {
@@ -1332,6 +1354,11 @@ pub(super) async fn start_job_for(
             None => (Probe::default(), false),
         }
     };
+    if let Some(ref d) = disc_resolved {
+        if d.duration_secs > 0.0 {
+            p.duration = d.duration_secs;
+        }
+    }
     let dovi_plan = dovi_strip_plan(&p, query);
     if dovi_plan == DoviStripPlan::UnsupportedProfile5 {
         app.tokens.lock().await.remove(&token);

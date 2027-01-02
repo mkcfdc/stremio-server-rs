@@ -1187,6 +1187,7 @@ mod tls_integration_tests {
             torrents: None,
             casting: crate::casting::CastingManager::new(reqwest::Client::new()),
             archives: crate::archives::ArchiveManager::new(),
+            disc: Arc::new(crate::disc::DiscManager::new()),
             nzb: crate::nzb::NzbManager::new(),
             probe_cache: crate::hls::ProbeCache::new(),
             hw_disabled: std::sync::atomic::AtomicBool::new(false),

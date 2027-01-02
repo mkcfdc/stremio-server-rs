@@ -87,7 +87,7 @@ impl ArchiveManager {
     }
 }
 
-pub(super) fn is_media_name(name: &str) -> bool {
+pub(crate) fn is_media_name(name: &str) -> bool {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     matches!(
         ext.as_str(),
@@ -103,6 +103,10 @@ pub(super) fn is_media_name(name: &str) -> bool {
             | "wmv"
             | "mpg"
             | "mpeg"
+            | "vob"
+            | "iso"
+            | "img"
+            | "bin"
     )
 }
 

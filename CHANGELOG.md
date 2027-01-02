@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Subtitle auto-sync: `GET /subtitles/autosync.vtt?video=<media>&from=<subtitle>[&track=N][&offset=ms]` returns an add-on subtitle aligned to the embedded subtitle timing, and `GET /subtitles/autosync.json` reports the result (`applied`, `method`, `confidence`, `offsetMs`, `scale`). The fit is a constant offset, plus a frame-rate ratio (for example 23.976 vs 25 fps) when that fits clearly better. Below the confidence threshold the original subtitle is returned unchanged. When the file has no embedded text track, bitmap-only embedded timing from the `/subtitleSignature` index is used, and with no embedded subtitle timing at all the server falls back to voice-activity alignment against the audio (up to 25 minutes of audio, 90 s timeout, one ffmpeg thread). Results are cached per media, subtitle and track. Logs never include media or subtitle URLs.
 - Fixed cast device list in `CAST_DEVICES` for Roku, Chromecast and DLNA, probed by unicast so it works on Docker bridge networks. `CAST_PUBLIC_BASE` sets the address devices use to reach the server. Multicast mDNS/SSDP discovery is now opt-in with `CASTING_MULTICAST=1`.
 - `GET` and `POST /roku/send?contentId=&mediaType=` open a title page in the sideloaded Roku channel.
 - HLS casting to Chromecast: existing HLS streams pass through, and other sources are served through `/hlsv2`. Subtitles selected during playback are forwarded to the device.

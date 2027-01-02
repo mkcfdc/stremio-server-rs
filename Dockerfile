@@ -54,9 +54,9 @@ RUN set -eu; \
       --enable-decoder=pgssub,dvdsub \
       --enable-parser=h264,hevc,av1,vp8,vp9,mpegvideo,mpeg4video,vc1,aac,aac_latm,ac3,dca,flac,opus,vorbis,mpegaudio,mlp,png,mjpeg \
       --enable-demuxer=mov,matroska,mpegts,mpegps,mpegvideo,avi,flv,asf,ogg,flac,aac,ac3,eac3,dts,mp3,wav,hls,concat,image2,srt,webvtt,ass,rm,wtv,mxf,dv,mjpeg,gif,png_pipe,data \
-      --enable-encoder=libx264,aac,mjpeg,png,ass,srt,webvtt \
+      --enable-encoder=libx264,aac,mjpeg,png,ass,srt,webvtt,pcm_s16le \
       --enable-encoder=h264_vaapi \
-      --enable-muxer=hls,mpegts,mp4,mov,matroska,mjpeg,image2,ass,srt,webvtt,null,mp4 \
+      --enable-muxer=hls,mpegts,mp4,mov,matroska,mjpeg,image2,ass,srt,webvtt,null,mp4,s16le \
       --enable-muxer=ipod \
       --enable-filter=scale,format,aformat,aresample,anull,null,hwupload,hwdownload,scale_vaapi,copy,null \
       --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,aac_adtstoasc,null,dca_core,mjpeg2jpeg,dovi_rpu,dovi_split,hevc_metadata,av1_metadata \

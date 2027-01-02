@@ -1559,3 +1559,343 @@ sleep 30
 }
 #[path = "core_contract_tests.rs"]
 mod core_contract;
+
+#[cfg(test)]
+mod autosync_http_tests {
+    use super::*;
+    use crate::autosync::parse_cues;
+    use axum::http::HeaderMap;
+
+    fn stamp(t: f64, comma: bool) -> String {
+        let ms = (t * 1000.0).round() as i64;
+        format!(
+            "{:02}:{:02}:{:02}{}{:03}",
+            ms / 3_600_000,
+            (ms / 60_000) % 60,
+            (ms / 1000) % 60,
+            if comma { "," } else { "." },
+            ms % 1000
+        )
+    }
+
+    fn dialogue(dur: f64, seed: u64) -> Vec<(f64, f64)> {
+        let mut x = seed;
+        let mut rnd = || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((x >> 33) as f64) / ((1u64 << 31) as f64)
+        };
+        let mut out = Vec::new();
+        let mut t = 3.0;
+        while t < dur - 5.0 {
+            let len = 1.2 + rnd() * 2.5;
+            out.push((t, t + len));
+            t += len + 0.4 + rnd() * 4.0;
+        }
+        out
+    }
+
+    fn srt(cues: &[(f64, f64)], scale: f64, offset: f64) -> String {
+        let mut s = String::new();
+        for (i, (a, b)) in cues.iter().enumerate() {
+            let (a, b) = ((a - offset) / scale, (b - offset) / scale);
+            s.push_str(&format!(
+                "{}\n{} --> {}\nLine {}\n\n",
+                i + 1,
+                stamp(a, true),
+                stamp(b, true),
+                i + 1
+            ));
+        }
+        s
+    }
+
+    fn ffmpeg(args: &[&str]) -> bool {
+        std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(args)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn wav(path: &std::path::Path, dur: f64, speech: &[(f64, f64)]) {
+        let rate = 8000usize;
+        let n = (dur * rate as f64) as usize;
+        let mut data = Vec::with_capacity(n * 2);
+        let mut x = 12345u64;
+        for i in 0..n {
+            let t = i as f64 / rate as f64;
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let noise = ((x >> 40) as f64 / 16777216.0 - 0.5) * 300.0;
+            let on = speech.iter().any(|&(a, b)| t >= a && t < b);
+            let v = if on {
+                // syllable-like amplitude modulation
+                let env = 0.6 + 0.4 * (2.0 * std::f64::consts::PI * 4.0 * t).sin();
+                9000.0 * env * (2.0 * std::f64::consts::PI * 220.0 * t).sin() + noise
+            } else {
+                noise
+            };
+            data.extend_from_slice(&(v as i16).to_le_bytes());
+        }
+        let mut f = Vec::new();
+        f.extend_from_slice(b"RIFF");
+        f.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        f.extend_from_slice(b"WAVEfmt ");
+        f.extend_from_slice(&16u32.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&(rate as u32).to_le_bytes());
+        f.extend_from_slice(&(rate as u32 * 2).to_le_bytes());
+        f.extend_from_slice(&2u16.to_le_bytes());
+        f.extend_from_slice(&16u16.to_le_bytes());
+        f.extend_from_slice(b"data");
+        f.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        f.extend_from_slice(&data);
+        std::fs::write(path, f).unwrap();
+    }
+
+    async fn serve_dir(dir: std::path::PathBuf) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router =
+            axum::Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap| {
+                let dir = dir.clone();
+                async move {
+                    let name = uri.path().trim_start_matches('/').to_string();
+                    let Ok(data) = std::fs::read(dir.join(&name)) else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    if let Some((a, b)) = headers
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|r| r.trim_start_matches("bytes=").split_once('-'))
+                    {
+                        let a: usize = a.parse().unwrap_or(0);
+                        let b: usize = if b.is_empty() {
+                            data.len() - 1
+                        } else {
+                            b.parse::<usize>()
+                                .unwrap_or(data.len() - 1)
+                                .min(data.len() - 1)
+                        };
+                        return Response::builder()
+                            .status(206)
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {}-{}/{}", a, b, data.len()),
+                            )
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .body(Body::from(data[a..=b].to_vec()))
+                            .unwrap();
+                    }
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/octet-stream"),
+                            (header::ACCEPT_RANGES, "bytes"),
+                        ],
+                        data,
+                    )
+                        .into_response()
+                }
+            });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://127.0.0.1:{}", port)
+    }
+
+    fn first_cue_start(vtt: &str) -> f64 {
+        parse_cues(vtt)[0].start
+    }
+
+    #[tokio::test]
+    async fn autosync_generated_fixtures() {
+        let (base, _app, tmp) = spawn_test_server().await;
+        let dur = 1500.0;
+        let reference = dialogue(dur, 42);
+        std::fs::write(tmp.join("ref.srt"), srt(&reference, 1.0, 0.0)).unwrap();
+        let d = dur.to_string();
+        let ok = ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c=black:s=64x64:r=10:d={}", d),
+            "-i",
+            tmp.join("ref.srt").to_str().unwrap(),
+            "-map",
+            "0:v",
+            "-map",
+            "1:s",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:s",
+            "srt",
+            tmp.join("embedded.mkv").to_str().unwrap(),
+        ]) && ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c=black:s=64x64:r=10:d={}", d),
+            "-i",
+            tmp.join("ref.srt").to_str().unwrap(),
+            "-map",
+            "0:v",
+            "-map",
+            "1:s",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:s",
+            "mov_text",
+            tmp.join("embedded.mp4").to_str().unwrap(),
+        ]);
+        if !ok {
+            eprintln!("ffmpeg unavailable; skipping autosync fixture test");
+            let _ = std::fs::remove_dir_all(tmp);
+            return;
+        }
+        // Audio-only media: speech bursts follow the reference cues.
+        wav(&tmp.join("speech.wav"), dur, &reference);
+        assert!(ffmpeg(&[
+            "-i",
+            tmp.join("speech.wav").to_str().unwrap(),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c=black:s=64x64:r=5:d={}", d),
+            "-map",
+            "1:v",
+            "-map",
+            "0:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-shortest",
+            tmp.join("audio.mp4").to_str().unwrap(),
+        ]));
+
+        let cases: Vec<(&str, f64, f64)> = vec![
+            ("late_2.5", 1.0, 2.5),
+            ("early_4", 1.0, -4.0),
+            ("aligned", 1.0, 0.0),
+            ("pal_speedup", 25.0 / 23.976, 1.0),
+            ("slow_down", 23.976 / 25.0, -0.5),
+        ];
+        for (name, scale, off) in &cases {
+            std::fs::write(
+                tmp.join(format!("{}.srt", name)),
+                srt(&reference, *scale, *off),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            tmp.join("unrelated.srt"),
+            srt(&dialogue(dur, 987), 1.0, 0.0),
+        )
+        .unwrap();
+        let up = serve_dir(tmp.clone()).await;
+        let http = reqwest::Client::new();
+        let mut report = Vec::new();
+
+        for media in ["embedded.mkv", "embedded.mp4", "audio.mp4"] {
+            for (name, scale, off) in cases
+                .iter()
+                .chain(std::iter::once(&("unrelated", 1.0, 0.0)))
+            {
+                let url = format!(
+                    "{}/subtitles/autosync.json?video={}/{}&from={}/{}.srt",
+                    base, up, media, up, name
+                );
+                let v: serde_json::Value =
+                    http.get(&url).send().await.unwrap().json().await.unwrap();
+                report.push(format!("{} {} -> {}", media, name, v));
+                if *name == "unrelated" {
+                    assert_eq!(v["applied"], false, "{} {}", media, v);
+                    continue;
+                }
+                assert_eq!(v["applied"], true, "{} {} {}", media, name, v);
+                let want_method = if media == "audio.mp4" {
+                    "audio"
+                } else {
+                    "embedded"
+                };
+                assert_eq!(v["method"], want_method, "{}", v);
+                let tol = if media == "audio.mp4" { 0.15 } else { 0.08 };
+                assert!(
+                    (v["offsetMs"].as_f64().unwrap() / 1000.0 - off).abs() < tol,
+                    "{} {} {}",
+                    media,
+                    name,
+                    v
+                );
+                assert!(
+                    (v["scale"].as_f64().unwrap() - scale).abs() < 1e-4,
+                    "{} {} {}",
+                    media,
+                    name,
+                    v
+                );
+                // The VTT itself is shifted.
+                let r = http
+                    .get(format!(
+                        "{}/subtitles/autosync.vtt?video={}/{}&from={}/{}.srt&offset=1000",
+                        base, up, media, up, name
+                    ))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.headers()["x-autosync-applied"], "1");
+                let body = r.text().await.unwrap();
+                let expect = reference[0].0 + 1.0;
+                assert!(
+                    (first_cue_start(&body) - expect).abs() < tol + 0.01,
+                    "{} {} first {} want {}",
+                    media,
+                    name,
+                    first_cue_start(&body),
+                    expect
+                );
+            }
+        }
+        // Cached second call.
+        let v: serde_json::Value = http
+            .get(format!(
+                "{}/subtitles/autosync.json?video={}/embedded.mkv&from={}/late_2.5.srt",
+                base, up, up
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v["cached"], true);
+        // Unrelated: VTT unchanged.
+        let body = http
+            .get(format!(
+                "{}/subtitles/autosync.vtt?video={}/embedded.mkv&from={}/unrelated.srt",
+                base, up, up
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let orig = std::fs::read_to_string(tmp.join("unrelated.srt")).unwrap();
+        let orig_first = parse_cues(&orig)[0].start;
+        assert!((first_cue_start(&body) - orig_first).abs() < 0.002);
+        for line in &report {
+            println!("AUTOSYNC {}", line);
+        }
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+}

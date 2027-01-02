@@ -7,6 +7,7 @@
 //!   Subtitles & subtitle auto-sync signatures, yt-dlp, Proxy, and Local add-on.
 
 mod archives;
+mod autosync;
 mod bif;
 mod casting;
 mod castv2;
@@ -103,6 +104,8 @@ fn build_router(app: Shared) -> Router {
         .route("/subtitles.srt", get(routes::subtitles_srt))
         .route("/subtitlesTracks", get(routes::subtitles_tracks))
         .route("/embedded/:track", get(routes::embedded_vtt))
+        .route("/subtitles/autosync.vtt", get(autosync::autosync_vtt))
+        .route("/subtitles/autosync.json", get(autosync::autosync_json))
         .route("/subtitleSignature", get(extras::subtitle_signature))
         .route("/opensubHash", get(routes::opensub_hash))
         .route("/tracks/:url", get(extras::tracks_route))

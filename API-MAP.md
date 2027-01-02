@@ -56,6 +56,7 @@ Protocol notes describing the HTTP routes of the Stremio streaming server v4.23.
 | `/nzb/prewarm` | POST | Prefetch opening NZB segments into the disk cache | no | **Native** |
 | `/bif/check`, `/bif/:key` | GET; HEAD on file | Queue or check lazy Roku BIF thumbnail generation; serve the BIF file with Range support | no | **Native** |
 | `/embedded/:track` | GET | Extract embedded text subtitle track as WebVTT (`/embedded/N.vtt?from=<media>&offset=<ms>`) | no | **Native** |
+| `/subtitles/autosync.vtt`, `/subtitles/autosync.json` | GET | Align an external subtitle (`from`) to the media (`video`) using embedded subtitle timing, or audio voice activity when there is none; JSON reports confidence | no | **Native** |
 | `/roku/send` | GET, POST | Open a title page in the sideloaded Roku channel (`contentId`, `mediaType`) | no | **Native** |
 | `/cache` | GET | Converted HLS segment cache statistics | no | **Native** |
 | `/src/:token` | GET, HEAD | Internal media relay | no | **Native** |

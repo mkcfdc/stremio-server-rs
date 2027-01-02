@@ -349,6 +349,8 @@ When copying video, playlists list the segments the muxer actually produces with
 | `GET /bif/check?mediaURL=<media>&trigger=1` | Report thumbnail status: `idle`, `queued`, `generating`, `ready` or `disabled`. Without `trigger=1` it only reports status |
 | `GET /bif/<key>.bif` | Serve a Roku BIF file with HTTP Range support; 404 until ready |
 
+`GET /subtitles/autosync.vtt?video=<media>&from=<subtitle>` returns an add-on subtitle shifted (and, for frame-rate differences, scaled) to match the embedded subtitle timing. `GET /subtitles/autosync.json` with the same parameters reports `applied`, `method` (`embedded`, `signature` or `audio`), `confidence`, `offsetMs` and `scale`. When confidence is below 0.5 the original subtitle is returned unchanged. Files without embedded subtitles use voice-activity alignment against the audio. `track=N` picks the embedded reference track and `offset=<ms>` adds a manual delay on top.
+
 `/subtitles.vtt`, `/subtitles.srt` and `/embedded/N.vtt` accept `offset=<ms>`. Positive values delay subtitles and negative values show them earlier; the offset is limited to ±10 minutes.
 
 Scrub thumbnails are 320 px wide and generated one job at a time, cached per release.

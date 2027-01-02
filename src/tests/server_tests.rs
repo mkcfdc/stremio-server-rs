@@ -70,6 +70,7 @@ pub(crate) async fn spawn_test_server_with(
         nzb: nzb::NzbManager::new(),
         probe_cache: hls::ProbeCache::new(),
         hw_disabled: std::sync::atomic::AtomicBool::new(false),
+        fs: fs::FsManager::empty(),
         ftp: ftp::FtpManager::new(),
         seg_cache: crate::hls::segcache::SegCache::open(&tmp, cache_max, cache_ttl),
         tls: Arc::new(crate::tls::TlsManager::new(
@@ -1900,3 +1901,9 @@ mod autosync_http_tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 }
+
+#[path = "ftp_compat_tests.rs"]
+mod ftp_compat;
+
+#[path = "fs_tests.rs"]
+mod fs_tests;

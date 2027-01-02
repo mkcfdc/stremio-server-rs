@@ -287,3 +287,49 @@ Measured against `stremio-rs` release binary on localhost HTTP Range (warm page 
 | DVD MODE1/2352 BIN/CUE (`bbb_dvd.bin`, HTTP Range) | MPEG-2 → H.264 transcode | 4.2 ms | 0.289 s | 0.261 s (at 300 s) |
 
 Local file / bare folder main-title detection took 0.5–2.1 ms. Virtual title streams matched the source clips/VOBs byte-for-byte across ISO, IMG, BIN/2352, bare BDMV/VIDEO_TS folders, and 4-volume stored RAR4.
+
+## Remote-file sources: FTP, FTPS, SFTP, SMB, NFS (2027-01-01 night)
+
+Measured through the new `/fs/<source>/test64m.bin` HTTP endpoint of a static musl release build (`x86_64-unknown-linux-musl`, `+crt-static`), with the server and the test servers (`proftpd` for FTP/FTPS, OpenSSH `sftp-server`, Samba, nfs-ganesha 4.3 for NFSv3 and NFSv4.1) running as separate containers on one Docker bridge network on the same VM. The file is a 64 MiB deterministic test file. Values are medians of 3 rounds. Each measurement started a fresh server process, so the block cache and pooled sessions were empty.
+
+- **Cold TTFB**: time to the first response byte of `Range: bytes=0-65535` on a fresh server (includes connect, login and open).
+- **Warm TTFB**: the same request repeated immediately on the same server process.
+- **50 MiB seek**: `Range: bytes=52428800-52494335` right after the warm request; time to first byte, and total time to receive all 64 KiB.
+- **64 MiB sustained**: a full `GET` of the file on a fresh server process.
+
+| Protocol | Cold TTFB (ms) | Warm TTFB (ms) | 50 MiB seek, first byte (ms) | 50 MiB seek, complete (ms) | 64 MiB sustained (MiB/s) |
+|---|---:|---:|---:|---:|---:|
+| FTP | 210.3 | 164.9 | 159.8 | 161.5 | 87.7 |
+| FTPS (explicit TLS) | 512.0 | 166.9 | 574.1 | 577.9 | 39.2 |
+| SFTP (ed25519 key) | 124.0 | 41.8 | 5.3 | 13.8 | 32.9 |
+| SMB2/3 (`smb2` 0.46) | 33.6 | 5.3 | 5.4 | 14.8 | 54.6 |
+| NFSv4.1 | 10.2 | 3.1 | 2.8 | 6.2 | 137.3 |
+| NFSv3 | 7.3 | 3.0 | 3.1 | 5.1 | 267.0 |
+
+Per-round values:
+
+- FTP: cold 214.2 / 151.6 / 210.3; warm 132.7 / 185.8 / 164.9; seek 232.6 / 159.8 / 151.8; throughput 85.6 / 87.7 / 89.4.
+- FTPS: cold 512.0 / 501.7 / 567.8; warm 166.9 / 150.5 / 253.3; seek 574.1 / 165.3 / 613.6; throughput 39.5 / 37.5 / 39.2.
+- SFTP: cold 122.3 / 124.0 / 181.1; warm 41.1 / 41.8 / 48.5; seek 5.4 / 5.0 / 5.5; throughput 31.1 / 35.5 / 32.9.
+- SMB: cold 1943.9 / 33.6 / 32.6; warm 3.7 / 6.2 / 5.3; seek 2.7 / 6.3 / 5.4; throughput 74.5 / 54.6 / 50.7.
+- NFSv4.1: cold 93.2 / 9.2 / 10.2; warm 3.1 / 2.9 / 3.2; seek 2.8 / 2.7 / 3.6; throughput 62.2 / 149.0 / 137.3.
+- NFSv3: cold 6.9 / 7.3 / 7.6; warm 3.0 / 3.1 / 2.9; seek 2.4 / 3.2 / 3.1; throughput 216.2 / 267.0 / 281.2.
+
+Notes:
+
+- FTP and FTPS stream with `REST`/`RETR` and do not use the shared block cache, so their warm TTFB stays close to a new transfer setup. Their seeks pay for a new `REST` transfer, which is why FTP/FTPS seek latency is much higher than SFTP/SMB/NFS.
+- FTPS adds a TLS handshake on the control and data connections.
+- The first SMB round took 1,944 ms cold (later rounds about 33 ms), and the first NFSv4.1 round took 93 ms cold (later rounds about 10 ms). These look like one-time server-side warm-up; the medians are not affected except that they hide the first-round cost.
+- All servers were local containers, so these numbers do not include WAN or Wi-Fi latency. Real NAS devices will differ.
+
+### SMB crate comparison
+
+Before choosing the SMB client, `vdavid/smb2` 0.46.2 and `afiffon/smb-rs` 0.13.0 were benchmarked directly (without HTTP) against the same Samba container and 64 MiB file, 3 rounds:
+
+| Crate | Cold TTFB (ms) | 50 MiB seek (ms) | 64 MiB sustained (MiB/s) |
+|---|---:|---:|---:|
+| `smb2` 0.46.2 | 27.9 | 8.9 | 61.4 |
+| `smb` 0.13.0 | 39.8 | 11.3 | 43.9 |
+
+`smb2` was faster on all three measures and is pure Rust with concurrent positional reads, so it is the SMB backend.
+

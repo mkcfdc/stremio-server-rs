@@ -266,6 +266,57 @@ Set `STREMIO_RS_TLS_CERT` and `STREMIO_RS_TLS_KEY` to serve your own certificate
 
 The images expose 12470. With host networking it is available directly. With published ports add `-p 12470:12470`. The cached certificate lives in the data volume.
 
+## Remote files (FTP, FTPS, SFTP, SMB, NFS)
+
+The existing Stremio FTP routes (`/ftp/create`, `/ftp/create/:key`, `/ftp/:fileName`, `/ftp/stream/:key/:fileName`, and `lz` Ftp sources with `ftp://` URLs) work unchanged. In addition, the server can stream read-only files from named remote sources over plain FTP, explicit FTPS, SFTP, SMB2/SMB3 and NFS (v3 or v4.1) through one route:
+
+```text
+GET|HEAD /fs/<source>/<path>
+```
+
+`<source>` is a name from the sources file, and `<path>` is the file path relative to that source's root (percent-encode spaces and special characters). Full HTTP `Range` requests are supported (`206`, `416`, `HEAD`). The URL can be used anywhere the server accepts an HTTP media URL, for example as the `mediaURL` of `/hlsv2` or `/roku.m3u8`, or directly by a player. HLS conversion reads it over loopback, so the bundled ffmpeg needs no FTP/SMB/NFS support of its own.
+
+Configure sources in a private JSON file and point the server at it:
+
+| Variable | Default | Description |
+|---|---|---|
+| `STREMIO_RS_FS_SOURCES_FILE` | unset | Path to the JSON file of named remote sources. When unset, `/fs/...` returns 404 for every source |
+| `STREMIO_RS_FS_CACHE_MB` | `64` | Size of the in-memory block cache shared by all remote sources (`0` disables it) |
+
+Example `fs-sources.json`:
+
+```json
+{
+  "sources": {
+    "nas-ftp":  { "type": "ftp",  "host": "192.168.1.20", "username": "media", "password_file": "/run/secrets/nas_pw" },
+    "nas-ftps": { "type": "ftps", "host": "192.168.1.20", "username": "media", "password_file": "/run/secrets/nas_pw" },
+    "nas-sftp": { "type": "sftp", "host": "192.168.1.20", "username": "media",
+                  "private_key_file": "/run/secrets/nas_sftp_key",
+                  "host_key": "SHA256:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                  "root": "/volume1/media" },
+    "nas-smb":  { "type": "smb",  "host": "192.168.1.20", "share": "media", "username": "media", "password_file": "/run/secrets/nas_pw" },
+    "nas-nfs":  { "type": "nfs",  "host": "192.168.1.20", "export": "/volume1/media", "version": "4.1", "uid": 1000, "gid": 1000 },
+    "old-nfs":  { "type": "nfs",  "host": "192.168.1.21", "export": "/export/media", "version": "3", "mountport": 20048 }
+  }
+}
+```
+
+With this file, `http://<server>:11470/fs/nas-smb/Movies/Example.mkv` streams `Movies/Example.mkv` from the SMB share.
+
+Common fields: `type` (`ftp`, `ftps`, `sftp`, `smb`, `nfs`), `host`, `port` (defaults 21, 22, 445, 2049), `root` (optional subdirectory), `username`, `password` or `password_file`, and `max_connections` (pooled sessions, 1–16; default 4 for FTP/FTPS, 2 otherwise). SFTP also accepts `private_key`/`private_key_file`, `private_key_passphrase`/`private_key_passphrase_file`, and `host_key` (`SHA256:...` fingerprint, as printed by `ssh-keygen -lf`). SMB requires `share`. NFS requires `export` and accepts `version` (`3`, `4` or `4.1`, default `4.1`), `uid`/`gid` (default 1000), `noresvport` (default `true`) and `mountport` (NFSv3 mount daemon port, for servers whose portmapper is unreachable). FTPS accepts `tls_insecure: true` to allow self-signed certificates.
+
+In Docker, mount the sources file and any secret files read-only, for example `-v /srv/stremio-fs:/etc/stremio-fs:ro -e STREMIO_RS_FS_SOURCES_FILE=/etc/stremio-fs/fs-sources.json`.
+
+Each protocol is a Cargo feature (`fs-ftp`, `fs-sftp`, `fs-smb`, `fs-nfs`), all enabled by default. FTP/FTPS support is always compiled in because the legacy `/ftp/*` routes use it, so `fs-ftp` is kept only as a compatibility flag. A source whose protocol was compiled out returns HTTP 501.
+
+Security notes:
+
+- `/fs/...` has no authentication of its own. Anyone who can reach the server's HTTP port can read any file under a configured source, so keep the server on a trusted LAN, as with the rest of the API.
+- Prefer `password_file`, `private_key_file` and `private_key_passphrase_file` over inline secrets, and keep the sources file readable only by the server user. Secrets are never written to logs.
+- Set `host_key` for SFTP sources. Without it the server accepts any host key.
+- Plain FTP, SMB and NFS send data and credentials unencrypted, and NFS AUTH_SYS trusts the client-supplied `uid`/`gid`. Use them only on a trusted network; prefer SFTP or FTPS across untrusted links.
+- Paths are read-only. `..`, encoded slashes, control characters and symlinks that resolve outside the source root are rejected.
+
 ## Monitoring and Home Assistant
 
 - `GET /status`: compact JSON, suitable for Home Assistant's RESTful sensor (includes per-provider NNTP counters under `nzb.providers`).
@@ -451,6 +502,7 @@ src/
 ├── torrent_routes.rs      # Torrent route dispatchers
 ├── extras.rs              # /tracks, /subtitles/*, /thumb.jpg, /yt/*
 ├── ftp.rs                 # Pure-Rust async FTP streaming with Range support
+├── fs/                    # Named read-only remote sources: FTP/FTPS, SFTP, SMB, NFS (/fs/:source/*path)
 ├── lz.rs                  # lz-string compressed query decoder
 ├── samples.rs             # AV capability test samples
 ├── castv2.rs              # Chromecast CastV2 TLS + protobuf client

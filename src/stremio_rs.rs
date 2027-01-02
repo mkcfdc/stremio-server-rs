@@ -14,6 +14,7 @@ mod castv2;
 mod config;
 pub(crate) mod disc;
 mod extras;
+pub(crate) mod fs;
 mod ftp;
 mod hls;
 mod lz;
@@ -60,6 +61,7 @@ pub struct App {
     pub probe_cache: hls::ProbeCache,
     /// Set after a hardware encoder fails; later jobs then use libx264.
     pub hw_disabled: std::sync::atomic::AtomicBool,
+    pub fs: Arc<fs::FsManager>,
     pub ftp: Arc<ftp::FtpManager>,
     pub seg_cache: hls::segcache::SegCache,
     pub tls: Arc<tls::TlsManager>,
@@ -313,6 +315,8 @@ fn build_router(app: Shared) -> Router {
                 archives::archive_stream_key(s, AxPath(("7zip".into(), k, f)), q, m, h)
             }),
         )
+        // Remote-file named source routes (FTP/FTPS, SFTP, SMB, NFS)
+        .route("/fs/:source/*path", get(fs::fs_stream).head(fs::fs_stream))
         // FTP routes
         .route("/ftp/create", any(ftp::ftp_create))
         .route("/ftp/create/:createKey", any(ftp::ftp_create_with_key))
@@ -445,6 +449,7 @@ async fn main() {
         nzb: nzb::NzbManager::new(),
         probe_cache: hls::ProbeCache::new(),
         hw_disabled: std::sync::atomic::AtomicBool::new(false),
+        fs: fs::FsManager::from_env(),
         ftp: ftp::FtpManager::new(),
         seg_cache: hls::segcache::SegCache::open(
             &cfg.cache,

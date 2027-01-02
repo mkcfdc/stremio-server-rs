@@ -9,6 +9,13 @@ readme = "README.md"
 keywords = ["stremio", "streaming", "hls", "roku"]
 categories = ["multimedia"]
 
+[features]
+default = ["fs-ftp", "fs-sftp", "fs-smb", "fs-nfs"]
+fs-ftp = []
+fs-sftp = ["dep:russh", "dep:russh-sftp"]
+fs-smb = ["dep:smb2"]
+fs-nfs = ["dep:nfs-rs"]
+
 [dependencies]
 axum = "0.7"
 bytes = "1"
@@ -33,6 +40,11 @@ ring = "0.17"
 hyper-util = { version = "0.1", features = ["server", "http1", "tokio", "service"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 sevenz-rust2 = { version = "0.9.0", default-features = false }
+suppaftp = { version = "13", default-features = false, features = ["tokio", "tokio-rustls-ring"] }
+russh = { version = "0.67", default-features = false, features = ["ring"], optional = true }
+russh-sftp = { version = "4", optional = true }
+smb2 = { version = "0.46", default-features = false, features = ["tokio"], optional = true }
+nfs-rs = { version = "0.13", default-features = false, optional = true }
 
 [profile.release]
 opt-level = 3

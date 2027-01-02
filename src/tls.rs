@@ -1191,6 +1191,7 @@ mod tls_integration_tests {
             nzb: crate::nzb::NzbManager::new(),
             probe_cache: crate::hls::ProbeCache::new(),
             hw_disabled: std::sync::atomic::AtomicBool::new(false),
+            fs: crate::fs::FsManager::empty(),
             ftp: crate::ftp::FtpManager::new(),
             seg_cache: crate::hls::segcache::SegCache::open(&cache, 0, Duration::from_secs(60)),
             tls: Arc::new(TlsManager::new(tls_cfg, cache)),

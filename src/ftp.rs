@@ -1,8 +1,17 @@
 //! Native FTP streaming (/ftp/create, /ftp/create/:key, /ftp/:fileName, /ftp/stream/:key/:fileName).
 //!
-//! Pure-Rust async FTP client over tokio::net::TcpStream with PASV, TYPE I, SIZE, FEAT/REST,
-//! and HTTP Range (206 Partial Content) streaming.
+//! Preserves full backward compatibility with Stremio's legacy FTP and `lz` Ftp routes
+//! (including `ftp://` URLs with inline credentials and stable `hash_id` keys), while
+//! sharing the pooled `crate::fs::ftp::FtpPool` engine:
+//! - Reuses authenticated control connections across seeks (no login per seek).
+//! - Supports IPv6 + EPSV with automatic PASV fallback.
+//! - Redacts passwords in `Debug` and logs.
+//! - Rejects CR/LF/NUL injection in host, credentials, and paths.
+//! - Evicts oldest entries via true LRU (cap 64) instead of clearing the whole registry.
 
+use crate::fs::config::SecretString;
+use crate::fs::ftp::{FtpEndpoint, FtpPool};
+use crate::fs::path::{mime_for_path, reject_control_chars};
 use crate::{archives::parse_byte_range, hash_id, percent_decode, query_str, Shared};
 use axum::{
     body::Body,
@@ -12,48 +21,157 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
-    sync::Mutex,
-};
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
-#[derive(Clone, Debug)]
+const MAX_FTP_STREAMS: usize = 64;
+const MAX_FTP_POOLS: usize = 32;
+
+#[derive(Clone)]
 pub struct FtpSpec {
     pub host: String,
     pub port: u16,
     pub user: String,
-    pub pass: String,
+    pub pass: SecretString,
     pub filepath: String,
     pub size: u64,
     pub supports_seek: bool,
     pub stream_url: String,
+    pub ftps: bool,
+}
+
+impl fmt::Debug for FtpSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FtpSpec")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("pass", &"[REDACTED]")
+            .field("filepath", &self.filepath)
+            .field("size", &self.size)
+            .field("supports_seek", &self.supports_seek)
+            .field("stream_url", &self.stream_url)
+            .field("ftps", &self.ftps)
+            .finish()
+    }
+}
+
+struct PoolEntry {
+    pool: Arc<FtpPool>,
+    last_touch: u64,
 }
 
 pub struct FtpManager {
     pub streams: Mutex<HashMap<String, FtpSpec>>,
+    touches: Mutex<HashMap<String, u64>>,
+    pools: Mutex<HashMap<FtpEndpoint, PoolEntry>>,
+    tick: AtomicU64,
 }
 
 impl FtpManager {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             streams: Mutex::new(HashMap::new()),
+            touches: Mutex::new(HashMap::new()),
+            pools: Mutex::new(HashMap::new()),
+            tick: AtomicU64::new(1),
         })
+    }
+
+    fn next_tick(&self) -> u64 {
+        self.tick.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub async fn insert_spec(&self, key: String, spec: FtpSpec) {
+        let tick = self.next_tick();
+        let mut map = self.streams.lock().await;
+        let mut touches = self.touches.lock().await;
+        map.insert(key.clone(), spec);
+        touches.insert(key, tick);
+        while map.len() > MAX_FTP_STREAMS {
+            if let Some(oldest_k) = map
+                .keys()
+                .min_by_key(|k| touches.get(*k).copied().unwrap_or(0))
+                .cloned()
+            {
+                map.remove(&oldest_k);
+                touches.remove(&oldest_k);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub async fn get_spec(&self, key: &str) -> Option<FtpSpec> {
+        let tick = self.next_tick();
+        let map = self.streams.lock().await;
+        if let Some(spec) = map.get(key) {
+            self.touches.lock().await.insert(key.to_string(), tick);
+            return Some(spec.clone());
+        }
+        None
     }
 
     pub async fn evict_idle(&self) {
         let mut map = self.streams.lock().await;
-        if map.len() > 64 {
-            map.clear();
+        let mut touches = self.touches.lock().await;
+        while map.len() > MAX_FTP_STREAMS {
+            if let Some(oldest_k) = map
+                .keys()
+                .min_by_key(|k| touches.get(*k).copied().unwrap_or(0))
+                .cloned()
+            {
+                map.remove(&oldest_k);
+                touches.remove(&oldest_k);
+            } else {
+                break;
+            }
         }
+    }
+
+    async fn get_pool(&self, ep: FtpEndpoint) -> Arc<FtpPool> {
+        let tick = self.next_tick();
+        let mut pools = self.pools.lock().await;
+        if let Some(e) = pools.get_mut(&ep) {
+            e.last_touch = tick;
+            return e.pool.clone();
+        }
+        while pools.len() >= MAX_FTP_POOLS {
+            if let Some(oldest) = pools
+                .iter()
+                .min_by_key(|(_, v)| v.last_touch)
+                .map(|(k, _)| k.clone())
+            {
+                pools.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let pool = FtpPool::new(ep.clone(), 4);
+        pools.insert(
+            ep,
+            PoolEntry {
+                pool: pool.clone(),
+                last_touch: tick,
+            },
+        );
+        pool
     }
 }
 
-pub fn parse_ftp_url(raw: &str) -> Result<(String, u16, String, String, String), String> {
-    let rest = raw
-        .strip_prefix("ftp://")
-        .ok_or_else(|| "expected ftp:// URL".to_string())?;
+/// Parse an `ftp://` or `ftps://` URL (supports IPv4, bracketed IPv6, and inline credentials)
+/// and reject any CR/LF/NUL injection in host, username, password, or path.
+pub fn parse_ftp_url(raw: &str) -> Result<(String, u16, String, String, String, bool), String> {
+    let (ftps, rest) = if let Some(r) = raw.strip_prefix("ftp://") {
+        (false, r)
+    } else if let Some(r) = raw.strip_prefix("ftps://") {
+        (true, r)
+    } else {
+        return Err("expected ftp:// or ftps:// URL".to_string());
+    };
     let (authority, path_part) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
@@ -64,152 +182,55 @@ pub fn parse_ftp_url(raw: &str) -> Result<(String, u16, String, String, String),
     } else {
         ("anonymous".into(), "anonymous@".into(), authority)
     };
-    let (host, port) = if let Some((h, p)) = hostport.rsplit_once(':') {
+    let (host, port) = if hostport.starts_with('[') {
+        if let Some(end) = hostport.find(']') {
+            let h = hostport[1..end].to_string();
+            let port = hostport[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(21);
+            (h, port)
+        } else {
+            return Err("invalid IPv6 host in ftp URL".into());
+        }
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
         (h.to_string(), p.parse::<u16>().unwrap_or(21))
     } else {
         (hostport.to_string(), 21)
     };
-    Ok((host, port, user, pass, percent_decode(path_part)))
+    let filepath = percent_decode(path_part);
+    reject_control_chars(&host, "ftp host")?;
+    reject_control_chars(&user, "ftp user")?;
+    reject_control_chars(&pass, "ftp password")?;
+    reject_control_chars(&filepath, "ftp path")?;
+    Ok((host, port, user, pass, filepath, ftps))
 }
 
-async fn read_ftp_reply(
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-) -> Result<(u16, String), String> {
-    let mut full = String::new();
-    let mut code: u16 = 0;
-    loop {
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
-            .await
-            .map_err(|_| "ftp timeout".to_string())?
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("ftp eof".into());
-        }
-        full.push_str(&line);
-        if line.len() >= 4 {
-            if let Ok(c) = line[..3].parse::<u16>() {
-                let sep = line.as_bytes()[3];
-                if code == 0 {
-                    code = c;
-                    if sep == b' ' {
-                        break;
-                    }
-                } else if c == code && sep == b' ' {
-                    break;
-                }
-            }
-        }
-    }
-    Ok((code, full))
-}
-
-async fn ftp_cmd(
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    cmd: &str,
-) -> Result<(u16, String), String> {
-    writer
-        .write_all(format!("{}\r\n", cmd).as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    read_ftp_reply(reader).await
-}
-
-fn parse_pasv_addr(reply: &str) -> Result<(String, u16), String> {
-    let s = reply.find('(').ok_or("no PASV (")? + 1;
-    let e = reply[s..].find(')').ok_or("no PASV )")?;
-    let nums: Vec<u8> = reply[s..s + e]
-        .split(',')
-        .filter_map(|p| p.trim().parse::<u8>().ok())
-        .collect();
-    if nums.len() != 6 {
-        return Err("bad PASV tuple".into());
-    }
-    let ip = format!("{}.{}.{}.{}", nums[0], nums[1], nums[2], nums[3]);
-    let port = ((nums[4] as u16) << 8) | (nums[5] as u16);
-    Ok((ip, port))
-}
-
-async fn ftp_connect_and_auth(
-    host: &str,
-    port: u16,
-    user: &str,
-    pass: &str,
-) -> Result<
-    (
-        BufReader<tokio::net::tcp::OwnedReadHalf>,
-        tokio::net::tcp::OwnedWriteHalf,
-    ),
-    String,
-> {
-    let sock = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| "ftp connect timeout".to_string())?
-        .map_err(|e| e.to_string())?;
-    let (rh, mut wh) = sock.into_split();
-    let mut reader = BufReader::new(rh);
-    let (code, _) = read_ftp_reply(&mut reader).await?;
-    if code / 100 != 2 {
-        return Err(format!("ftp greeting {}", code));
-    }
-    let (c1, _) = ftp_cmd(&mut reader, &mut wh, &format!("USER {}", user)).await?;
-    if c1 == 331 {
-        let (c2, _) = ftp_cmd(&mut reader, &mut wh, &format!("PASS {}", pass)).await?;
-        if c2 / 100 != 2 {
-            return Err(format!("ftp auth failed {}", c2));
-        }
-    } else if c1 / 100 != 2 {
-        return Err(format!("ftp user failed {}", c1));
-    }
-    let _ = ftp_cmd(&mut reader, &mut wh, "TYPE I").await?;
-    Ok((reader, wh))
-}
-
-async fn probe_ftp(url: &str) -> Result<FtpSpec, String> {
-    let (host, port, user, pass, filepath) = parse_ftp_url(url)?;
-    let (mut reader, mut writer) = ftp_connect_and_auth(&host, port, &user, &pass).await?;
-    let (fc, ftxt) = ftp_cmd(&mut reader, &mut writer, "FEAT")
-        .await
-        .unwrap_or((500, String::new()));
-    let supports_seek = fc / 100 == 2 && ftxt.to_ascii_uppercase().contains("REST");
-    let (sc, stxt) = ftp_cmd(&mut reader, &mut writer, &format!("SIZE {}", filepath)).await?;
-    if sc != 213 {
-        let _ = ftp_cmd(&mut reader, &mut writer, "QUIT").await;
-        return Err(format!("SIZE failed: {}", sc));
-    }
-    let size: u64 = stxt
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or("bad SIZE reply")?;
-    let _ = ftp_cmd(&mut reader, &mut writer, "QUIT").await;
+async fn probe_ftp(mgr: &FtpManager, url: &str) -> Result<FtpSpec, String> {
+    let (host, port, user, pass, filepath, ftps) = parse_ftp_url(url)?;
+    let ep = FtpEndpoint {
+        host: host.clone(),
+        port,
+        user: user.clone(),
+        pass: SecretString::new(pass.clone()),
+        ftps,
+        tls_insecure: false,
+    };
+    let pool = mgr.get_pool(ep).await;
+    let st = pool.stat_path(&filepath).await.map_err(|e| e.to_string())?;
     let filename = filepath.rsplit('/').next().unwrap_or("stream.bin");
     let key = hash_id(url);
     Ok(FtpSpec {
         host,
         port,
         user,
-        pass,
+        pass: SecretString::new(pass),
         filepath: filepath.clone(),
-        size,
-        supports_seek,
+        size: st.size,
+        supports_seek: st.supports_seek,
         stream_url: format!("/ftp/stream/{}/{}", key, filename),
+        ftps,
     })
-}
-
-fn mime_for_ftp(name: &str) -> &'static str {
-    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "mp4" | "m4v" => "video/mp4",
-        "mkv" => "video/x-matroska",
-        "webm" => "video/webm",
-        "avi" => "video/x-msvideo",
-        "ts" => "video/mp2t",
-        "mp3" => "audio/mpeg",
-        "txt" => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    }
 }
 
 async fn do_ftp_create(
@@ -258,7 +279,7 @@ async fn do_ftp_create(
     let Some(url) = url else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Cannot parse FTP URL").into_response();
     };
-    let mut spec = match probe_ftp(&url).await {
+    let mut spec = match probe_ftp(&app.ftp, &url).await {
         Ok(s) => s,
         Err(e) => {
             return (
@@ -283,7 +304,7 @@ async fn do_ftp_create(
     }
     spec.stream_url = format!("/ftp/stream/{}/{}", key, filename);
     let redirect_to = spec.stream_url.clone();
-    app.ftp.streams.lock().await.insert(key.clone(), spec);
+    app.ftp.insert_spec(key.clone(), spec).await;
 
     if method == Method::POST {
         Json(json!({ "key": key })).into_response()
@@ -338,14 +359,10 @@ pub async fn ftp_stream(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    let spec = {
-        let map = app.ftp.streams.lock().await;
-        map.get(&key).cloned()
-    };
-    let Some(spec) = spec else {
+    let Some(spec) = app.ftp.get_spec(&key).await else {
         return (StatusCode::NOT_FOUND, "ftp stream key not found").into_response();
     };
-    let mime = mime_for_ftp(&spec.filepath);
+    let mime = mime_for_path(&spec.filepath);
     if method == Method::HEAD {
         return Response::builder()
             .status(StatusCode::OK)
@@ -381,65 +398,31 @@ pub async fn ftp_stream(
         (StatusCode::OK, 0, spec.size.saturating_sub(1))
     };
 
-    let (mut reader, mut writer) =
-        match ftp_connect_and_auth(&spec.host, spec.port, &spec.user, &spec.pass).await {
-            Ok(c) => c,
-            Err(e) => {
-                return (StatusCode::BAD_GATEWAY, format!("ftp connect: {}", e)).into_response()
-            }
-        };
-    let (pc, ptxt) = match ftp_cmd(&mut reader, &mut writer, "PASV").await {
-        Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
-    };
-    if pc != 227 {
-        return (StatusCode::BAD_GATEWAY, format!("PASV failed {}", pc)).into_response();
-    }
-    let (data_ip, data_port) = match parse_pasv_addr(&ptxt) {
-        Ok(a) => a,
-        Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
-    };
-    // If PASV returned 0.0.0.0 or unroutable, fall back to control host
-    let connect_host = if data_ip == "0.0.0.0" {
-        spec.host.clone()
+    let len = if spec.size == 0 {
+        0
     } else {
-        data_ip
+        end.saturating_sub(start).saturating_add(1)
     };
-    let data_sock = match tokio::time::timeout(
-        Duration::from_secs(10),
-        TcpStream::connect((connect_host.as_str(), data_port)),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        _ => return (StatusCode::BAD_GATEWAY, "ftp data connect failed").into_response(),
+    let ep = FtpEndpoint {
+        host: spec.host.clone(),
+        port: spec.port,
+        user: spec.user.clone(),
+        pass: spec.pass.clone(),
+        ftps: spec.ftps,
+        tls_insecure: false,
     };
-    if start > 0 {
-        let (rc, _) = match ftp_cmd(&mut reader, &mut writer, &format!("REST {}", start)).await {
-            Ok(r) => r,
-            Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
-        };
-        if rc != 350 {
-            return (StatusCode::METHOD_NOT_ALLOWED, "REST rejected").into_response();
+    let pool = app.ftp.get_pool(ep).await;
+    let body = if len == 0 {
+        Body::empty()
+    } else {
+        match pool
+            .open_range_stream(spec.filepath.clone(), spec.size, start, end)
+            .await
+        {
+            Ok(stream) => Body::from_stream(stream),
+            Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
         }
-    }
-    let (retr_c, _) =
-        match ftp_cmd(&mut reader, &mut writer, &format!("RETR {}", spec.filepath)).await {
-            Ok(r) => r,
-            Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
-        };
-    if retr_c / 100 != 1 {
-        return (StatusCode::BAD_GATEWAY, format!("RETR failed {}", retr_c)).into_response();
-    }
-
-    let len = if spec.size == 0 { 0 } else { end - start + 1 };
-    let limited = data_sock.take(len);
-    let stream = tokio_util::io::ReaderStream::new(limited);
-    // Keep control connection alive briefly and close cleanly after
-    tokio::spawn(async move {
-        let _ = read_ftp_reply(&mut reader).await;
-        let _ = ftp_cmd(&mut reader, &mut writer, "QUIT").await;
-    });
+    };
 
     let mut b = Response::builder()
         .status(status)
@@ -455,6 +438,6 @@ pub async fn ftp_stream(
             format!("bytes {}-{}/{}", start, end, spec.size),
         );
     }
-    b.body(Body::from_stream(stream))
+    b.body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

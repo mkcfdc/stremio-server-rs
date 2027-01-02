@@ -846,8 +846,10 @@ async fn audio_pcm(app: &Shared, src: &str) -> Result<Vec<i16>, String> {
             "8000",
             "-threads",
             "1",
+            "-c:a",
+            "pcm_s16le",
             "-f",
-            "s16le",
+            "matroska",
             "pipe:1",
         ])
         .kill_on_drop(true)
@@ -858,6 +860,13 @@ async fn audio_pcm(app: &Shared, src: &str) -> Result<Vec<i16>, String> {
         .map_err(|_| "ffmpeg failed".to_string())?;
     if out.stdout.len() < 2 {
         return Err("no audio decoded".to_string());
+    }
+    if out.stdout.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        let pcm = matroska_pcm(&out.stdout);
+        if pcm.is_empty() {
+            return Err("no audio decoded".to_string());
+        }
+        return Ok(pcm);
     }
     Ok(out
         .stdout
@@ -887,6 +896,209 @@ fn cpu_used_ms() -> u64 {
 
 extern "C" {
     fn sysconf(name: i32) -> i64;
+}
+
+/// Read an EBML variable-length integer. Returns (value, length, all_value_bits_set).
+fn ebml_vint(b: &[u8], p: usize, keep_marker: bool) -> Option<(u64, usize, bool)> {
+    let first = *b.get(p)?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 || p + len > b.len() {
+        return None;
+    }
+    let mask = if len == 8 { 0 } else { 0xffu8 >> len };
+    let mut v = if keep_marker {
+        first as u64
+    } else {
+        (first & mask) as u64
+    };
+    let mut all_ones = (first & mask) == mask;
+    for &x in &b[p + 1..p + len] {
+        v = (v << 8) | x as u64;
+        all_ones &= x == 0xff;
+    }
+    Some((v, len, all_ones))
+}
+
+/// Extract little-endian 16-bit mono samples from a Matroska stream that carries one
+/// pcm_s16le audio track. The production image's ffmpeg has no raw PCM muxer, so the
+/// audio fallback asks for Matroska output instead.
+pub(crate) fn matroska_pcm(b: &[u8]) -> Vec<i16> {
+    let mut out = Vec::new();
+    if b.len() < 4 || b[..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+        return out;
+    }
+    // Walk top-level elements to find the Segment, then walk its children.
+    let mut p = 0usize;
+    let mut seg: Option<(usize, usize)> = None;
+    while p < b.len() {
+        let Some((id, idl, _)) = ebml_vint(b, p, true) else {
+            break;
+        };
+        let Some((size, sl, unknown)) = ebml_vint(b, p + idl, false) else {
+            break;
+        };
+        let start = p + idl + sl;
+        let end = if unknown {
+            b.len()
+        } else {
+            (start + size as usize).min(b.len())
+        };
+        if id == 0x1853_8067 {
+            seg = Some((start, end));
+            break;
+        }
+        p = end;
+    }
+    let Some((mut p, end)) = seg else { return out };
+    let mut clusters: Vec<(usize, usize)> = Vec::new();
+    while p < end {
+        let Some((id, idl, _)) = ebml_vint(b, p, true) else {
+            break;
+        };
+        let Some((size, sl, unknown)) = ebml_vint(b, p + idl, false) else {
+            break;
+        };
+        let start = p + idl + sl;
+        let cend = if unknown {
+            end
+        } else {
+            (start + size as usize).min(end)
+        };
+        if id == 0x1F43_B675 {
+            clusters.push((start, cend));
+        }
+        if cend <= p {
+            break;
+        }
+        p = cend;
+    }
+    for (cs, ce) in clusters {
+        let mut q = cs;
+        while q < ce {
+            let Some((id, idl, _)) = ebml_vint(b, q, true) else {
+                break;
+            };
+            let Some((size, sl, unknown)) = ebml_vint(b, q + idl, false) else {
+                break;
+            };
+            let start = q + idl + sl;
+            let bend = if unknown {
+                ce
+            } else {
+                (start + size as usize).min(ce)
+            };
+            match id {
+                0xA3 => push_block(&b[start..bend], &mut out),
+                0xA0 => {
+                    let mut r = start;
+                    while r < bend {
+                        let Some((bid, bil, _)) = ebml_vint(b, r, true) else {
+                            break;
+                        };
+                        let Some((bs, bsl, _)) = ebml_vint(b, r + bil, false) else {
+                            break;
+                        };
+                        let bs0 = r + bil + bsl;
+                        let be = (bs0 + bs as usize).min(bend);
+                        if bid == 0xA1 {
+                            push_block(&b[bs0..be], &mut out);
+                        }
+                        if be <= r {
+                            break;
+                        }
+                        r = be;
+                    }
+                }
+                _ => {}
+            }
+            if bend <= q {
+                break;
+            }
+            q = bend;
+        }
+    }
+    out
+}
+
+/// A block: track vint, int16 timestamp, flags, then frame data (lacing handled).
+fn push_block(blk: &[u8], out: &mut Vec<i16>) {
+    let Some((_, tl, _)) = ebml_vint(blk, 0, false) else {
+        return;
+    };
+    if blk.len() < tl + 3 {
+        return;
+    }
+    let flags = blk[tl + 2];
+    let lacing = (flags >> 1) & 0x3;
+    let data = &blk[tl + 3..];
+    let mut frames: Vec<&[u8]> = Vec::new();
+    if lacing == 0 {
+        frames.push(data);
+    } else {
+        if data.is_empty() {
+            return;
+        }
+        let n = data[0] as usize + 1;
+        let mut p = 1;
+        let mut sizes: Vec<usize> = Vec::new();
+        match lacing {
+            2 => {
+                // fixed-size lacing
+                let each = (data.len() - p) / n;
+                sizes = vec![each; n];
+            }
+            1 => {
+                // Xiph lacing
+                for _ in 0..n - 1 {
+                    let mut s = 0usize;
+                    while p < data.len() {
+                        let v = data[p];
+                        p += 1;
+                        s += v as usize;
+                        if v != 255 {
+                            break;
+                        }
+                    }
+                    sizes.push(s);
+                }
+            }
+            _ => {
+                // EBML lacing
+                let Some((first, l, _)) = ebml_vint(data, p, false) else {
+                    return;
+                };
+                p += l;
+                sizes.push(first as usize);
+                let mut prev = first as i64;
+                for _ in 1..n - 1 {
+                    let Some((v, l, _)) = ebml_vint(data, p, false) else {
+                        return;
+                    };
+                    p += l;
+                    let bias = (1i64 << (7 * l as i64 - 1)) - 1;
+                    prev += v as i64 - bias;
+                    sizes.push(prev.max(0) as usize);
+                }
+            }
+        }
+        let mut off = p;
+        for s in &sizes {
+            if off + s > data.len() {
+                return;
+            }
+            frames.push(&data[off..off + s]);
+            off += s;
+        }
+        if n > sizes.len() && off <= data.len() {
+            frames.push(&data[off..]);
+        }
+    }
+    for f in frames {
+        out.extend(f.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)));
+    }
 }
 
 // ---------------------------------------------------------------- orchestration

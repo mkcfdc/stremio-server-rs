@@ -140,6 +140,27 @@ The January 1 rerun above compared numbers recorded at different times, on diffe
 
 Public-swarm throughput varies widely between rounds, so single runs should not be compared. Earlier alternating runs the same evening showed the same ordering: the fixed build was at or above `latest` and clearly above the unfixed build in most rounds (for example, full stream with no Range header, 5 rounds: `latest` 23.13, `3633ef2` 20.06, fixed 22.62 MiB/s; open-ended Range, 5 rounds: `latest` 31.61, `3633ef2` 19.54, fixed 24.33 MiB/s).
 
+## Torrent seek latency A/B: multi-peer urgent pieces (2027-01-01 night)
+
+Measured on the same 6-vCPU Linux VM (192.168.0.207) in an isolated test container on its own port, with a fresh cache directory per run, alternating builds back to back: `sha-7baff02` (adaptive lookahead baseline) vs the multi-peer urgent-piece build (pinned `mkcfdc/rqbit` `7b8518cf`: PR #702 urgent steals, up to 3 peers per urgent piece with varied chunk order and completion cancels, plus direct-offset `stream_at_with_lookahead`).
+
+Torrent: CC-licensed **Big Buck Bunny** (`dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c`, 276 MiB MP4). Each seek round started a cold container, ran `/create`, did a 64 KiB read at byte 0 plus a 1 s swarm settle, then issued 10 backwards open-ended Range seeks from 250 MiB down to 25 MiB in 25 MiB steps (so every target piece was uncached), reading 64 KiB per seek. Three alternating rounds per build gave 30 seeks per build, followed by 3 alternating full-file `Range: bytes=0-` throughput rounds and a 64 KiB read + 8 s idle check.
+
+Two sessions were run. Session 1 (about 10:12 PM CST) used a test image built from the same fork source through a local path dependency. Session 2 (about 11:01 PM CST) used the release binary built from the pinned git revision `7b8518cf`, while other test containers (FTP/SFTP/SMB/NFS test servers) were running on the VM.
+
+| Metric | Session 1 `sha-7baff02` | Session 1 new build | Session 2 `sha-7baff02` | Session 2 new build |
+| --- | ---: | ---: | ---: | ---: |
+| Seek first-byte p50 (30 seeks) | 611.8 ms | **241.5 ms** (-60.5%) | 601.0 ms | **306.4 ms** (-49.0%) |
+| Seek first-byte p90 (30 seeks) | 1,695.4 ms | **395.3 ms** (-76.7%) | 1,753.4 ms | **554.3 ms** (-68.4%) |
+| Seek first-byte mean (min / max) | 752.1 ms (102.7 / 1,994.0) | **267.1 ms** (66.9 / 604.9) | 857.0 ms (184.4 / 3,650.3) | **370.5 ms** (92.6 / 1,383.3) |
+| Seek first 64 KiB p50 / p90 | 612.6 / 1,695.8 ms | **242.4 / 396.1 ms** | 601.4 / 1,753.8 ms | **306.8 / 556.1 ms** |
+| Sustained throughput `Range: bytes=0-` (median / mean) | 28.25 / 26.09 MiB/s (30.30, 28.25, 19.72) | 32.92 / 33.31 MiB/s (34.49, 32.92, 32.54) | 20.12 / 26.17 MiB/s (20.12, 39.17, 19.22) | 21.03 / 25.32 MiB/s (21.03, 18.56, 36.36) |
+| 64 KiB bounded read + 8 s idle, downloaded | 1.25 MiB | 1.25 MiB | 1.25 MiB | 1.25 MiB |
+
+Per-round seek p50 / p90, session 1: round 1 1,035.5 / 1,705.8 → 314.2 / 395.3 ms; round 2 631.1 / 1,213.0 → 241.5 / 281.0 ms; round 3 395.6 / 1,204.9 → 215.1 / 232.9 ms. Session 2: round 1 388.3 / 872.3 → 384.6 / 554.3 ms; round 2 906.4 / 1,382.9 → 228.5 / 948.6 ms; round 3 676.1 / 2,880.5 → 293.0 / 351.7 ms.
+
+Seeks were faster in both sessions, most clearly at p90. In session 2 the first round's median was essentially unchanged (388.3 vs 384.6 ms), and one seek on the new build took 1,383 ms. Sustained throughput varied widely between rounds on the public swarm: session 1 favored the new build, session 2 was about even (median slightly higher, mean slightly lower), so throughput is best described as not regressed rather than improved. The short-read bandwidth saving from the adaptive lookahead is unchanged.
+
 ## Historical comparison: Node vs Rust (3-run medians)
 
 | Category | Metric | Node | `stremio-rs` | Former `roku-rs` | Speedup / Delta |

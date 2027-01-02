@@ -10,12 +10,11 @@ use axum::{
 };
 use librqbit::{ManagedTorrent, Session};
 use std::collections::{HashMap, HashSet};
-use std::io::SeekFrom;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
 
@@ -288,11 +287,12 @@ impl TorrentEngine {
         let h_tail = handle.clone();
         let tail_start = total.saturating_sub(piece_len);
         tokio::spawn(async move {
-            if let Ok(mut ts) = h_tail.stream_with_lookahead(file_idx, piece_len).await {
-                if ts.seek(SeekFrom::Start(tail_start)).await.is_ok() {
-                    let mut buf = [0u8; 64 * 1024];
-                    let _ = tokio::time::timeout(Duration::from_secs(20), ts.read(&mut buf)).await;
-                }
+            if let Ok(mut ts) = h_tail
+                .stream_at_with_lookahead(file_idx, tail_start, piece_len)
+                .await
+            {
+                let mut buf = [0u8; 64 * 1024];
+                let _ = tokio::time::timeout(Duration::from_secs(20), ts.read(&mut buf)).await;
             }
         });
     }
@@ -372,9 +372,9 @@ impl TorrentEngine {
             .await;
 
         let lookahead = stream_lookahead(len, piece_len);
-        let mut fstream = match handle
+        let fstream = match handle
             .clone()
-            .stream_with_lookahead(file_idx, lookahead)
+            .stream_at_with_lookahead(file_idx, start, lookahead)
             .await
         {
             Ok(s) => s,
@@ -386,15 +386,6 @@ impl TorrentEngine {
                     .into_response()
             }
         };
-        if start > 0 {
-            if let Err(e) = fstream.seek(SeekFrom::Start(start)).await {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("seek error: {}", e),
-                )
-                    .into_response();
-            }
-        }
         let prefetch_ctx = Some(PrefetchCtx {
             session: self.session.clone(),
             handle: handle.clone(),

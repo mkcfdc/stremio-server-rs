@@ -5,7 +5,8 @@ services:
       context: .
       target: cpu
     restart: unless-stopped
-    # Host networking is required for Chromecast (mDNS) and DLNA (SSDP) discovery.
+    # Host networking is only needed for optional multicast discovery (CASTING_MULTICAST=1).
+    # With CAST_DEVICES you can replace it with a bridge network and published ports.
     network_mode: host
     environment:
       STREMIO_RS_PORT: "11470"

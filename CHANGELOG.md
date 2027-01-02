@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Fixed cast device list in `CAST_DEVICES` for Roku, Chromecast and DLNA, probed by unicast so it works on Docker bridge networks. `CAST_PUBLIC_BASE` sets the address devices use to reach the server. Multicast mDNS/SSDP discovery is now opt-in with `CASTING_MULTICAST=1`.
+- `GET` and `POST /roku/send?contentId=&mediaType=` open a title page in the sideloaded Roku channel.
+- HLS casting to Chromecast: existing HLS streams pass through, and other sources are served through `/hlsv2`. Subtitles selected during playback are forwarded to the device.
+- Lazy Roku BIF scrub thumbnails: `GET /bif/check` queues or checks background generation and `GET /bif/<key>.bif` serves the file. Limited by `STREMIO_RS_BIF_CACHE_MAX` (default 512 MiB) and spaced by `STREMIO_RS_BIF_INTERVAL_SECS` (default 30). Generation pauses while the server is busy with live playback.
+- `stripDoVi=1` on `/hlsv2` and `/roku.m3u8` removes Dolby Vision metadata without re-encoding: profiles 8.1 and 7 become HDR10, 8.4 becomes HLG and 8.2 becomes SDR. Profile 5 returns HTTP 422.
+- Device-aware audio-only transcoding: the server copies video that the client supports and converts only unsupported audio, such as DTS to AAC for Roku.
+- `audioTrack=N` (alias `audioStreamIndex=N`) selects the audio track for `/hlsv2` and `/roku.m3u8`.
+- `GET /embedded/N.vtt` extracts embedded text subtitles as WebVTT, and `GET /subtitlesTracks?from=<media>` lists embedded subtitle tracks. `offset=<ms>` shifts external and embedded subtitle timing.
+- `/hlsv2/probe` reports default, forced, commentary and hearing-impaired track flags and whether subtitle tracks are text or bitmap.
+- Direct range streaming of stored 7z and ZIP archives from NZB releases, alongside stored RAR archives.
+- `archive` classification in `POST /nzb/check`, and an `x-archive-reason` header when an unreadable, encrypted or incomplete archive is rejected.
+- `POST /nzb/check` checks sample NZB articles for availability across multiple NNTP providers, with per-provider statistics.
+
 - Torrent playback window (`stream_only`) via pinned [`mkcfdc/rqbit`](https://github.com/mkcfdc/rqbit) fork: peers download only pieces inside active stream lookahead windows, cutting idle/short-read bandwidth and disk usage.
 - One-shot tail-piece prefetch for video files so MP4 `moov` atoms and MKV `Cues` are ready for immediate suffix-range reads.
 - Automatic idle torrent pause (`STREMIO_RS_TORRENT_IDLE_SEC`, default 300s) with transparent resume on next stream request, continuous `last_used` updates during playback, and eviction protection while any stream is active.
@@ -29,6 +42,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Fixed next-episode prefetch to track actual bytes read rather than the end of open-ended `Range: bytes=0-` requests or short container tail probes; direct streams and `HEAD` requests now select only the requested file, and `HEAD` no longer opens a torrent stream.
 - NZB disk segment cache now survives server restarts; previously startup deleted it before rebuilding the index.
 - NZB/Usenet streams are now included in the existing stream counters, byte totals and send rate. HTTP errors on NZB routes are also counted.
+
+- Cast start positions are now interpreted correctly as milliseconds, and casting failures are reported as `{"error": "..."}`.
+- NZB archives: rebuild obfuscated RAR sets from yEnc and PAR2 names, support old-style RAR volume rollover, and verify that a set is complete before streaming. The largest non-sample video is selected when no file is specified.
+- Stream-copy seeks now start at the keyframe where the requested segment begins. Copy-mode playlists list the actual segments and durations, and requests past the last copy segment return 404.
+- `/opensubHash` rejects origins that ignore range requests for files larger than 64 KiB, instead of returning an incorrect hash.
+- Improved HLS probe reuse, conversion capacity handling and job identification.
 
 ## [0.3.0] - 2026-12-29
 

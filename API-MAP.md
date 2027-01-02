@@ -15,7 +15,7 @@ Protocol notes describing the HTTP routes of the Stremio streaming server v4.23.
 | `/settings` | GET, POST | Server settings (`options`, `values`, `baseUrl`); persisted to `server-settings.json` & synced to torrent engine | yes | **Native** |
 | `/stats.json` | GET | All torrent engine stats | yes | **Native** (`librqbit`) |
 | `/network-info` | GET | LAN interfaces | no | **Native** |
-| `/device-info` | GET | Hardware acceleration availability | no | **Native** |
+| `/device-info` | GET | List of hardware acceleration availability entries | no | **Native** |
 | `/get-https` | GET | HTTPS certificate endpoint | no | **Native**: obtains the Stremio certificate, returns `{ipAddress, domain, port}`; Node-compatible 500 when no cert |
 | `/hwaccel-profiler` | GET | Hardware acceleration profiling (VAAPI check) | no | **Native** |
 | `/create` | GET, POST | Create torrent from `from` (magnet/URL/hash) or `blob` (hex `.torrent`, base64 also accepted) | torrents | **Native** (`librqbit`) |
@@ -23,20 +23,20 @@ Protocol notes describing the HTTP routes of the Stremio streaming server v4.23.
 | `/{infoHash}/{fileIdx}`, `/{infoHash}/{fileIdx}/{name}` | GET, HEAD | Stream torrent file (video, audio, or embedded subtitle) with HTTP `Range` / `206` | yes | **Native** (`librqbit`) |
 | `/{infoHash}/stats.json`, `/{infoHash}/{fileIdx}/stats.json` | GET | Per-torrent / per-file stats (including `subtitles` list) | yes | **Native** (`librqbit`) |
 | `/{infoHash}/remove`, `/removeAll` | GET, POST | Remove torrent(s) & clean cache (+ LRU `cacheSize` enforcement) | no | **Native** (`librqbit`) |
-| `/hlsv2/probe?mediaURL=`, `/probe?mediaURL=` | GET | `ffprobe` JSON (`format`, `streams`) | yes | **Native** |
-| `/hlsv2/:id/master.m3u8` | GET | HLS master playlist (honours `audioCodecs`, `maxAudioChannels`) | yes | **Native** |
+| `/hlsv2/probe?mediaURL=`, `/probe?mediaURL=` | GET | `ffprobe` JSON (`format`, `streams`), track disposition flags, text or bitmap subtitle type and attachment filenames and MIME types | yes | **Native** |
+| `/hlsv2/:id/master.m3u8` | GET | HLS master playlist (honours `audioCodecs`, `videoCodecs`, `maxAudioChannels`, `maxWidth`, `audioTrack`, `stripDoVi`) | yes | **Native** |
 | `/hlsv2/:id/:track.m3u8`, `/hlsv2/:id/:dir/:file` | GET | HLS media playlists & MPEG-TS segments | yes | **Native** |
 | `/hlsv2/:id/status.json`, `/hlsv2/status` | GET | Active conversion status | no | **Native** |
 | `/hlsv2/:id/destroy` | GET | Stop conversion & kill `ffmpeg` | no | **Native** |
 | `/hlsv2/:id/source/subtitle/:sub`, `/hlsv2/:id/source/attachment/:att`, `/hlsv2/:id/burn` | GET | Embedded ASS subtitle & font attachment extraction + burn ack | web subs | **Native** (`ffmpeg`) |
-| `/roku.m3u8`, `/s/:id/:name`, `/stop` | GET | Roku-friendly MPEG-TS HLS (VOD playlist, instant seek). Served by `stremio-rs` on its main port; query parameters (`url` or `mediaURL`, plus `audioCodecs`, `maxAudioChannels`). `/stop` answers `stopped <n>`. | yes (Roku) | **Native** |
-| `/subtitles.vtt`, `/subtitles.srt`, `/subtitlesTracks` | GET | Subtitle fetch, encoding detect (UTF-8/16/Win-1252), SRT→VTT | yes | **Native** |
+| `/roku.m3u8`, `/s/:id/:name`, `/stop` | GET | Roku-friendly MPEG-TS HLS (VOD playlist, instant seek). Served by `stremio-rs` on its main port; query parameters (`url` or `mediaURL`, plus `audioCodecs`, `videoCodecs`, `maxAudioChannels`, `maxWidth`, `audioTrack`, `stripDoVi`). `/stop` answers `stopped <n>`. | yes (Roku) | **Native** |
+| `/subtitles.vtt`, `/subtitles.srt`, `/subtitlesTracks` | GET | Subtitle fetch, encoding detect (UTF-8/16/Win-1252), SRT→VTT; `offset=<ms>` shifts timing; `/subtitlesTracks?from=` lists embedded subtitle tracks | yes | **Native** |
 | `/subtitleSignature` | GET | Embedded subtitle timing signature, container and frame rate (MKV, MP4) | no | **Native** |
-| `/opensubHash` | GET | 64-bit OpenSubtitles hash via Range requests | yes | **Native** |
+| `/opensubHash` | GET | 64-bit OpenSubtitles hash via Range requests; rejects origins that ignore ranges | yes | **Native** |
 | `/embedded-ass/`, `/embedded-ass/:track.ass`, `/embedded-ass/fonts`, `/embedded-ass/font/:font` | GET | Matroska embedded ASS & font metadata/extraction | web subs | **Native** (`ffmpeg`/`ffprobe`) |
-| `/casting`, `/casting/` | GET | Discovered Chromecast (mDNS) + DLNA/UPnP (SSDP) device list JSON array | no | **Native** (mDNS + SSDP) |
+| `/casting`, `/casting/` | GET | Cast device list JSON array: fixed `CAST_DEVICES`, plus Chromecast mDNS and DLNA SSDP discovery when `CASTING_MULTICAST=1` | no | **Native** |
 | `/casting/:devID` | GET | Single cast device JSON (404 if unknown) | no | **Native** |
-| `/casting/:devID/player` | GET, POST | Cast playback control (`source`, `paused`, `time`, `volume`, `stop`, `subtitles*`) + UPnP/DLNA SOAP `AVTransport`/`RenderingControl` | no | **Native** |
+| `/casting/:devID/player` | GET, POST | Cast playback control (`source`, `paused`, `time` in milliseconds, `volume`, `stop`, `subtitles*`) + UPnP/DLNA SOAP `AVTransport`/`RenderingControl` | no | **Native** |
 | `/casting/transcode`, `/casting/convert` | GET | Live MPEG-TS transcode for casting | no | **Native** (`ffmpeg`) |
 | `/zip/create`, `/zip/create/:key`, `/zip/stream`, `/zip/stream/:key/:fileName` | GET, POST, HEAD | Stream file inside ZIP archive with HTTP `Range` / `206` | no | **Native** (pure Rust `zip`) |
 | `/tar/create`, `/tar/create/:key`, `/tar/stream`, `/tar/stream/:key/:fileName` | GET, POST, HEAD | Stream file inside TAR archive with HTTP `Range` / `206` | no | **Native** (pure Rust `tar`) |
@@ -51,7 +51,14 @@ Protocol notes describing the HTTP routes of the Stremio streaming server v4.23.
 | `/{first}/{second}/hls.m3u8`, `master.m3u8`, `stream.m3u8` | GET | Legacy torrent/URL HLS playlists (307 redirect to `/hlsv2`) | older clients | **Native** |
 | `/local-addon/manifest.json`, `catalog`, `meta`, `stream` | GET | Built-in local files Stremio add-on | no | **Native** |
 | `/proxy`, `/proxy/:opts/*rest` | GET, HEAD | HTTP stream proxy with custom request and response headers & `Range` | some add-ons | **Native** |
-| `/nzb/create`, `/nzb/create/:key`, `/nzb/stream` | GET, POST | Usenet NNTP/yEnc NZB streaming | no | **Native** |
+| `/nzb/create`, `/nzb/create/:createKey`, `/nzb/stream`, `/nzb/stream/:key/:fileName` | GET, POST; HEAD on stream | Usenet NNTP/yEnc NZB streaming with multiple providers, including stored RAR, 7z and ZIP archives | no | **Native** |
+| `/nzb/check` | POST | NZB availability check across providers; may include an `archive` classification | no | **Native** |
+| `/nzb/prewarm` | POST | Prefetch opening NZB segments into the disk cache | no | **Native** |
+| `/bif/check`, `/bif/:key` | GET; HEAD on file | Queue or check lazy Roku BIF thumbnail generation; serve the BIF file with Range support | no | **Native** |
+| `/embedded/:track` | GET | Extract embedded text subtitle track as WebVTT (`/embedded/N.vtt?from=<media>&offset=<ms>`) | no | **Native** |
+| `/roku/send` | GET, POST | Open a title page in the sideloaded Roku channel (`contentId`, `mediaType`) | no | **Native** |
+| `/cache` | GET | Converted HLS segment cache statistics | no | **Native** |
+| `/src/:token` | GET, HEAD | Internal media relay | no | **Native** |
 | `/{SERVER_IPC_KEY}/downloader/*` | GET | Desktop-only IPC downloader (`DOWNLOADER_DISABLED` on headless/Docker) | no | **Not applicable** (desktop IPC only) |
 
 ## Standalone mode (no Node fallback)

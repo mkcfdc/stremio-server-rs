@@ -17,9 +17,11 @@ The server reports `serverVersion` as `4.23.0-rs` in `GET /settings` so clients 
 - **HLS conversion** (`/hlsv2/*`): full-length VOD playlists with 2 s segments. Requesting a segment that is not encoded yet (a far seek) restarts ffmpeg at that point, so forward and backward seeks are fast.
 - **Roku route** (`/roku.m3u8`): a single muxed MPEG-TS HLS stream with a VOD playlist and the same instant seeking, for Roku clients that do not handle the separate audio and video renditions of `/hlsv2`.
 - **Hardware encoding** with VAAPI (AMD/Intel on Linux) and optional AMF (Windows, untested), with automatic fallback to libx264 if the hardware encoder fails or stalls.
-- **Subtitles**: fetch and convert SRT/VTT, list tracks, OpenSubtitles hash, embedded ASS and font extraction, and embedded-subtitle timing signatures for MKV and MP4.
-- **Archives, FTP and Usenet**: stream files from ZIP, TAR, TGZ, RAR and 7z archives, from FTP servers, and from NZB files over NNTP/NNTPS. The companion add-on [usenetstreamer-rs](https://github.com/mkcfdc/usenetstreamer-rs) searches Usenet indexers and streams NZB releases through this server.
-- **Casting**: Chromecast discovery over mDNS and DLNA/UPnP discovery over SSDP, with playback control.
+- **Subtitles and audio tracks**: fetch and convert SRT/VTT, extract embedded text subtitles as WebVTT, shift subtitle timing, select an audio track, OpenSubtitles hash, embedded ASS and font extraction, and embedded-subtitle timing signatures for MKV and MP4.
+- **Device-aware playback**: optionally strip Dolby Vision metadata (`stripDoVi=1`), and copy compatible video while converting only unsupported audio.
+- **Scrubbing thumbnails**: lazy background generation of Roku BIF thumbnail files, paused while the server is busy with live playback.
+- **Archives, FTP and Usenet**: stream files from ZIP, TAR, TGZ, RAR and 7z archives, from FTP servers, and from NZB files over NNTP/NNTPS with multiple providers and failover. The companion add-on [usenetstreamer-rs](https://github.com/mkcfdc/usenetstreamer-rs) searches Usenet indexers and streams NZB releases through this server.
+- **Casting**: Roku, Chromecast and DLNA devices listed in `CAST_DEVICES`, which works on normal Docker bridge networks; optional multicast discovery; and `/roku/send` to open a title page on the Roku.
 - **Small footprint**: a few MB of resident memory when idle (see [Benchmarks](#benchmarks)).
 - **Docker images**: a small CPU-only image and a GPU (VAAPI) image, usable as a replacement for the official `stremio/server` container.
 - **Monitoring**: `/status` JSON and `/metrics` Prometheus endpoints for Home Assistant and other monitoring tools.
@@ -59,11 +61,12 @@ docker run -d --name stremio-rs --restart unless-stopped \
 curl http://localhost:11470/health
 ```
 
-Run the GPU image with the GPU passed through (host networking also enables casting discovery):
+Run the GPU image with the GPU passed through:
 
 ```bash
 docker run -d --name stremio-rs --restart unless-stopped \
-  --network host \
+  -p 11470:11470 \
+  -p 12470:12470 \
   --device /dev/dri:/dev/dri \
   -v stremio-data:/root/.stremio-server \
   ghcr.io/mkcfdc/stremio-server-rs:gpu
@@ -78,13 +81,13 @@ docker build --target cpu -t ghcr.io/mkcfdc/stremio-server-rs:latest .
 docker build --target gpu -t ghcr.io/mkcfdc/stremio-server-rs:gpu .
 ```
 
-Set the streaming server URL in Stremio to `http://<host>:11470`, for example `http://192.168.1.10:11470`. To use casting with a published port, replace `-p 11470:11470` with `--network host`.
+Set the streaming server URL in Stremio to `http://<host>:11470`, for example `http://192.168.1.10:11470`. To use casting on a normal bridge network, set `CAST_DEVICES` (see [Casting and send to Roku](#casting-and-send-to-roku)).
 
 The container initializes its data directory at startup and then drops privileges, running the server as UID/GID 10001. You can also pass `--user 10001:10001`, but then the data volume must already be writable by that user. The server has no authentication; only expose it on a trusted LAN or through a VPN or authenticating reverse proxy.
 
 ### Compose
 
-[docker-compose.yml](docker-compose.yml) builds the CPU image and uses host networking for Chromecast (mDNS) and DLNA (SSDP) discovery.
+[docker-compose.yml](docker-compose.yml) builds the CPU image and uses host networking. Host networking is only needed for optional multicast discovery (`CASTING_MULTICAST=1`); with `CAST_DEVICES`, Compose can use a bridge network and publish ports 11470 and 12470 instead.
 
 ```bash
 docker compose up -d --build
@@ -123,7 +126,7 @@ All variables in [Environment variables](#environment-variables) work in Docker.
 | `SETTINGS_PATH` | `APP_PATH` | Official image variable for the directory containing `server-settings.json`, read during initial migration |
 | `FFMPEG_BIN` / `FFPROBE_BIN` | *(empty)* | Official aliases for the FFmpeg and FFprobe paths |
 | `PORT` | *(empty)* | Official alias for `STREMIO_RS_PORT` |
-| `CASTING_DISABLED` | `0` | Set to `1` to disable casting discovery. Unlike the official image, discovery is enabled by default. |
+| `CASTING_DISABLED` | `0` | Set to `1` to disable casting discovery for fixed devices and multicast. Multicast discovery additionally requires `CASTING_MULTICAST=1`. |
 | `NO_CORS` | *(empty)* | Accepted for compatibility. The Rust server already allows cross-origin requests. |
 
 Non-empty `STREMIO_RS_*` variables override the corresponding official aliases.
@@ -201,6 +204,8 @@ The lockfile pins some crates so the project also builds with Rust 1.85.
 | `STREMIO_RS_NZB_MAX_BYTES` | `67108864` | Max request body size in bytes for NZB create and stream routes only (default 64 MiB). Other routes use `STREMIO_RS_MAX_BODY_BYTES`. Empty, invalid, or zero values use the default. |
 | `STREMIO_RS_SEGMENT_CACHE_MAX` | `5G` | Max disk space for converted segments in the cache directory's `.segcache` folder; bytes or K/M/G suffix, `0` disables |
 | `STREMIO_RS_SEGMENT_CACHE_TTL` | `24h` | Time since last use before a cached segment expires; seconds or s/m/h/d suffix, `0` means no expiry |
+| `STREMIO_RS_BIF_CACHE_MAX` | `512M` | Max disk space for cached BIF scrub thumbnails; `0` disables thumbnail generation |
+| `STREMIO_RS_BIF_INTERVAL_SECS` | `30` | Seconds between scrub thumbnails (clamped to `10..=30`) |
 | `STREMIO_RS_NNTP_HOST` | unset | Server-side NNTP provider host used when an NZB stream omits `servers` (private mode) |
 | `STREMIO_RS_NNTP_PORT` | `563` / `119` | Server-side NNTP port (`563` for TLS, `119` for plain) |
 | `STREMIO_RS_NNTP_TLS` | `1` | Enable TLS (NNTPS) for the server-side NNTP provider (`0` disables) |
@@ -219,7 +224,10 @@ The lockfile pins some crates so the project also builds with Rust 1.85.
 | `STREMIO_RS_TORRENT_IDLE_SEC` | `300` | Seconds of inactivity before an idle torrent is automatically paused (`0` disables; automatically unpaused on the next stream request) |
 | `STREMIO_RS_TORRENT_DL_LIMIT` | unset | Optional BitTorrent download rate limit in bytes/sec |
 | `STREMIO_RS_TORRENT_UL_LIMIT` | unset | Optional BitTorrent upload rate limit in bytes/sec |
-| `CASTING_DISABLED` | `0` | Set `1` to disable mDNS/SSDP casting discovery |
+| `CAST_DEVICES` | *(empty)* | Fixed cast devices probed by unicast, separated by commas or semicolons. See [Casting and send to Roku](#casting-and-send-to-roku) for the format |
+| `CASTING_MULTICAST` | `0` | Set to exactly `1` to also discover Chromecast devices over mDNS and DLNA devices over SSDP. In Docker this requires host networking |
+| `CAST_PUBLIC_BASE` | *(empty)* | Base URL that cast devices use to reach this server, for example `http://192.168.1.10:11470`. When empty, derived from the request |
+| `CASTING_DISABLED` | `0` | Set `1` to disable casting discovery for fixed devices and multicast |
 | `STREMIO_RS_PROXY_POLICY` | `open` | Opt-in `/proxy` restriction: `open`, `block-private`, or `allowlist` |
 | `STREMIO_RS_PROXY_ALLOWLIST` | *(empty)* | Comma-separated allowed hostnames/suffixes when policy is `allowlist` |
 | `RUST_LOG` | `info` | Structured log level (`error`, `warn`, `info`, `debug`, `trace`); URLs are redacted |
@@ -322,6 +330,65 @@ Hardware fallback: if a hardware encoder fails to start or exits before producin
 
 On Fedora, stock Mesa disables H.264/HEVC VA-API for some AMD GPUs; RPM Fusion's `mesa-va-drivers-freeworld` enables it.
 
+## Playback, subtitles and audio tracks
+
+Both `/hlsv2/:id/master.m3u8` and `/roku.m3u8` accept these options:
+
+- `audioTrack=N` (or `audioStreamIndex=N`) selects a zero-based audio track. An out-of-range value falls back to the first audio track. Each selected track gets its own conversion job.
+- `stripDoVi=1` copies Dolby Vision video and removes the Dolby Vision metadata. Profile 8.1 becomes HDR10, profile 7 becomes its HDR10 base layer, profile 8.4 becomes HLG and profile 8.2 becomes SDR. Profile 5 and other sources without a compatible base layer return HTTP 422.
+- `videoCodecs` and `maxWidth` describe what the client can play; `allowHdr`, `allowDoVi`, `allow10bit` and `maxBitDepth` describe further capabilities. If the client supports the video, the server copies it and converts only unsupported audio, for example converting DTS to AAC for Roku.
+
+When copying video, playlists list the segments the muxer actually produces with their real durations. A seek starts at the keyframe where the requested segment begins, and requests past the last segment return 404. `/hlsv2/probe` reports default, forced, commentary and hearing-impaired flags, and marks subtitle tracks as text or bitmap.
+
+| Route | Purpose |
+|---|---|
+| `GET /subtitlesTracks?from=<media>` | List embedded subtitle tracks with language, title, flags and a WebVTT path. Returns `[]` without a media URL |
+| `GET /embedded/N.vtt?from=<media>` | Extract embedded text subtitle track N (zero-based) as WebVTT. Missing and bitmap tracks return 404 |
+| `GET /subtitles.vtt`, `GET /subtitles.srt` | Fetch external subtitles |
+| `GET /opensubHash?videoUrl=<media>` | OpenSubtitles hash. Rejects origins that ignore range requests for files larger than 64 KiB |
+| `GET /bif/check?mediaURL=<media>&trigger=1` | Report thumbnail status: `idle`, `queued`, `generating`, `ready` or `disabled`. Without `trigger=1` it only reports status |
+| `GET /bif/<key>.bif` | Serve a Roku BIF file with HTTP Range support; 404 until ready |
+
+`/subtitles.vtt`, `/subtitles.srt` and `/embedded/N.vtt` accept `offset=<ms>`. Positive values delay subtitles and negative values show them earlier; the offset is limited to ±10 minutes.
+
+Scrub thumbnails are 320 px wide and generated one job at a time, cached per release.
+
+## Usenet and archives
+
+Configure several providers in `<cache>/nntp_servers.json` (or the file named by `STREMIO_RS_NNTP_SERVERS_FILE`), using a mode-0600 file containing a JSON array or an object with a `servers` array. A provider set through `STREMIO_RS_NNTP_HOST` comes first, followed by the providers in the file. The server moves to another provider when an article is missing or a provider has a connection problem, and keeps track of which provider works for each release. `/status` includes per-provider counters.
+
+- `/nzb/create` registers an NZB and returns a key for `/nzb/stream`.
+- `POST /nzb/check` checks article availability across providers. For an archive it can also return an `archive` object classifying the archive and its contents.
+- `POST /nzb/prewarm` stores the opening segments in the disk cache. Disable it with `STREMIO_RS_NZB_PREWARM=false`.
+
+Stored (uncompressed) RAR4/RAR5, 7z and ZIP archives in NZB releases stream directly with HTTP Range requests, including multi-volume sets. Obfuscated volume names are recovered from yEnc headers and PAR2 data, and old-style RAR sets that roll over from `.r99` to `.s00` are supported. When no file is selected, the server picks the largest video that is not a sample. Compressed archives are downloaded and extracted in full before playback. Archives that are encrypted, incomplete or otherwise unreadable return HTTP 422 with an `x-archive-reason` header, such as `incomplete-rar-set`, `encrypted-archive`, `unsupported-archive` or `no-playable-file`.
+
+## Casting and send to Roku
+
+List devices in `CAST_DEVICES`. This works with the default Docker bridge network:
+
+```bash
+docker run -d --name stremio-rs -p 11470:11470 -v stremio-data:/root/.stremio-server \
+  -e 'CAST_DEVICES=roku|Bedroom Roku|192.168.1.20:8060,chromecast|Living Room TV|192.168.1.21' \
+  -e CAST_PUBLIC_BASE=http://192.168.1.10:11470 \
+  ghcr.io/mkcfdc/stremio-server-rs:latest
+```
+
+Each entry is `kind|name|host[:port]` or `kind|host`, where the kind is `roku`, `chromecast` or `dlna`. Separate entries with commas or semicolons. Default ports are 8060 for Roku and 8009 for Chromecast.
+
+Devices are listed by `GET /casting` while they answer a unicast probe, which repeats every 30 seconds. Multicast discovery is off unless `CASTING_MULTICAST=1`.
+
+`POST /casting/:devID/player` starts and controls playback. Its `time` value is in **milliseconds**. Chromecast receives HLS: existing HLS streams are passed through, and other sources go through `/hlsv2`. Subtitles selected after playback starts are forwarded to the device. Failures are returned as `{"error": "..."}`.
+
+`GET` or `POST /roku/send?contentId=<id>&mediaType=<type>` opens a title page in the sideloaded Roku channel, where the viewer chooses a stream:
+
+```text
+http://192.168.1.10:11470/roku/send?contentId=movie/tt0111161&mediaType=movie
+http://192.168.1.10:11470/roku/send?contentId=series/tt0903747:1:2&mediaType=series
+```
+
+The parameters can also be sent as a JSON body. This requires a channel with deep-link support (build 22 or later).
+
 ## Roku notes
 
 `/roku.m3u8` is served on the main port by the same job manager, encoder settings and concurrency limit as `/hlsv2`.
@@ -333,7 +400,7 @@ On Fedora, stock Mesa disables H.264/HEVC VA-API for some AMD GPUs; RPM Fusion's
 Behaviour:
 
 - Probes the source with ffprobe. If the probe fails, or no segment is produced, the route returns 422.
-- Copies video when it is H.264, 8-bit, and at most 1920 px wide. Otherwise transcodes to H.264, scaled to at most 1280 px wide.
+- By default, copies video when it is H.264, 8-bit, and at most 1920 px wide. Otherwise transcodes to H.264, scaled to at most 1280 px wide. The options in [Playback, subtitles and audio tracks](#playback-subtitles-and-audio-tracks) adjust this for the client.
 - Copies audio when it is AAC, AC3 or EAC3 with at most 6 channels (or as limited by the `audioCodecs` / `maxAudioChannels` query parameters). Otherwise converts to AAC.
 - Output is MPEG-TS HLS with a full-length VOD playlist (`#EXT-X-PLAYLIST-TYPE:VOD`).
 - Idle jobs are removed after 180 s. ffmpeg is killed on stop, idle cleanup and shutdown.
@@ -356,8 +423,8 @@ Measured against the official Node streaming server v4.23.0 on the same machine 
 
 ## Known limits
 
-- `/nzb` has only been tested against a mock NNTP server, not a real Usenet provider.
-- Chromecast playback has not been tested end to end; only device discovery and status reads were checked.
+- Compressed NZB archives must be fully downloaded and extracted before playback; only stored archives stream immediately. Encrypted archives are rejected.
+- Chromecast casting has not been retested end to end on a real Chromecast since the move to HLS.
 - `h264_amf` is untested, and VAAPI encoding has not been tested on real hardware.
 - Compatibility was checked against the Android apps' requests, but playback on a real Android device has not been retested.
 
@@ -370,6 +437,7 @@ src/
 ├── util.rs                # Structured RUST_LOG logger with URL redaction, query/hash helpers
 ├── settings.rs            # /settings, /heartbeat, /stats.json, /network-info, /device-info, /health
 ├── monitor.rs             # /status JSON and /metrics Prometheus monitoring
+├── bif.rs                 # Lazy Roku BIF scrub thumbnails
 ├── tls.rs                 # HTTPS listener on 12470, /get-https certificate flow, certificate cache and renewal
 ├── proxy.rs               # /src/:token relay, CORS, /proxy with ProxyPolicy enforcement
 ├── routes.rs              # Subtitles, /opensubHash, /local-addon, /hwaccel-profiler
@@ -382,9 +450,9 @@ src/
 ├── hls/                   # hlsv2 & Roku VOD HLS engine, probe cache, reaper, routes
 ├── torrent/               # librqbit engine, file-focus streaming, next-episode prefetch
 ├── archives/              # Streaming download + zip/tar/tgz/rar/7z extraction & Range streaming
-├── nzb/                   # Pooled TLS NNTP client, yEnc, on-demand Range/read-ahead, bounded L1/L2 cache, stored RAR4/RAR5
-├── subtitles/             # Matroska & MP4 subtitle timing signature inspector
-├── casting/               # mDNS/SSDP discovery & Chromecast/DLNA playback control
+├── nzb/                   # Pooled TLS NNTP client, yEnc, on-demand Range/read-ahead, bounded L1/L2 cache, stored RAR, 7z and ZIP archives
+├── subtitles/             # Embedded subtitles, timing offsets and timing signatures
+├── casting/               # Fixed cast devices, optional discovery, Roku/Chromecast/DLNA control
 └── tests/                 # Server & compatibility test suites
 ```
 
